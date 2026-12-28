@@ -19,7 +19,6 @@ const allowedOrigins = (process.env.CLIENT_ORIGIN || '')
 
 const corsOptions = {
   origin(origin, callback) {
-    // Allow non-browser requests (health checks, curl, server-to-server)
     if (!origin) {
       return callback(null, true);
     }
@@ -38,7 +37,6 @@ const corsOptions = {
 
 app.use(helmet());
 app.use(cors(corsOptions));
-app.options('*', cors(corsOptions));
 
 app.use(express.json({ limit: '5mb' }));
 app.use(morgan('combined'));
