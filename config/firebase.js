@@ -1,27 +1,28 @@
+const fs = require('fs');
 const { initializeApp, getApps, cert } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
 
+const SECRET_FILE_PATH = '/etc/secrets/firebase-service-account.json';
+
 function getServiceAccount() {
-  const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
-  if (!raw) {
-    throw new Error('FIREBASE_SERVICE_ACCOUNT environment variable is missing.');
+  if (fs.existsSync(SECRET_FILE_PATH)) {
+    return JSON.parse(fs.readFileSync(SECRET_FILE_PATH, 'utf8'));
   }
 
-  const parsed = JSON.parse(raw);
-
-  // Render / env vars sometimes escape newlines in private_key as literal "\\n"
-  if (typeof parsed.private_key === 'string') {
-    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+    const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+    if (typeof parsed.private_key === 'string') {
+      parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+    }
+    return parsed;
   }
 
-  return parsed;
+  throw new Error('Firebase credentials not found (missing secret file and FIREBASE_SERVICE_ACCOUNT).');
 }
 
 const app = getApps().length
   ? getApps()[0]
-  : initializeApp({
-      credential: cert(getServiceAccount()),
-    });
+  : initializeApp({ credential: cert(getServiceAccount()) });
 
 const messaging = getMessaging(app);
 
