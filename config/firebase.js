@@ -1,11 +1,29 @@
-const admin = require('firebase-admin');
+const { initializeApp, getApps, cert } = require('firebase-admin/app');
+const { getMessaging } = require('firebase-admin/messaging');
 
-if (!admin.apps.length) {
-  const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-  admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount)
-  });
+function getServiceAccount() {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
+  if (!raw) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT environment variable is missing.');
+  }
+
+  const parsed = JSON.parse(raw);
+
+  // Render / env vars sometimes escape newlines in private_key as literal "\\n"
+  if (typeof parsed.private_key === 'string') {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  }
+
+  return parsed;
 }
+
+const app = getApps().length
+  ? getApps()[0]
+  : initializeApp({
+      credential: cert(getServiceAccount()),
+    });
+
+const messaging = getMessaging(app);
 
 const sendPushNotification = async (tokens, title, body, data = {}) => {
   if (!tokens || tokens.length === 0) return;
@@ -15,15 +33,14 @@ const sendPushNotification = async (tokens, title, body, data = {}) => {
     data: Object.fromEntries(
       Object.entries(data).map(([k, v]) => [k, String(v)])
     ),
-    tokens
+    tokens,
   };
 
   try {
-    const response = await admin.messaging().sendEachForMulticast(message);
-    return response;
+    return await messaging.sendEachForMulticast(message);
   } catch (err) {
     console.error('FCM Notification Error:', err.message);
   }
 };
 
-module.exports = { admin, sendPushNotification };
+module.exports = { app, messaging, sendPushNotification };
