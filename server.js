@@ -143,7 +143,18 @@ function adminOnly(req, res, next) {
   next();
 }
 
-// -------------------- Database Bootstrap & Seeded Admin --------------------
+// -------------------- Database Bootstrap, Migrations & Seeded Admin --------------------
+async function ensureColumn(table, column, definition) {
+  const [rows] = await pool.query(
+    `SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+    [table, column]
+  );
+  if (!rows.length) {
+    await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
+  }
+}
+
 async function initDatabase() {
   const statements = [
     `CREATE TABLE IF NOT EXISTS users (
@@ -305,6 +316,28 @@ async function initDatabase() {
   for (const sql of statements) {
     await pool.query(sql);
   }
+
+  // Idempotent migrations for legacy tables
+  await ensureColumn('users', 'role', "ENUM('user','admin') NOT NULL DEFAULT 'user'");
+  await ensureColumn('users', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+  await ensureColumn('users', 'avatar_url', 'VARCHAR(500) NULL');
+  await ensureColumn('users', 'cover_url', 'VARCHAR(500) NULL');
+  await ensureColumn('users', 'allow_tagged_on_profile', 'TINYINT(1) NOT NULL DEFAULT 1');
+  await ensureColumn('users', 'allow_non_friend_mentions', 'TINYINT(1) NOT NULL DEFAULT 1');
+
+  await ensureColumn('posts', 'page_id', 'BIGINT NULL');
+  await ensureColumn('posts', 'group_id', 'BIGINT NULL');
+  await ensureColumn('posts', 'shared_post_id', 'BIGINT NULL');
+  await ensureColumn('posts', 'media_type', "ENUM('image','video','audio') NULL");
+
+  await ensureColumn('group_members', 'status', "ENUM('invited','pending','approved') NOT NULL DEFAULT 'approved'");
+  await ensureColumn('group_members', 'invited_by', 'BIGINT NULL');
+
+  await ensureColumn('conversations', 'e2ee_enabled', 'TINYINT(1) NOT NULL DEFAULT 1');
+  await ensureColumn('conversation_members', 'public_key', 'TEXT NULL');
+  await ensureColumn('conversation_members', 'typing_at', 'DATETIME NULL');
+  await ensureColumn('messages', 'is_e2ee', 'TINYINT(1) NOT NULL DEFAULT 1');
+  await ensureColumn('messages', 'envelope_json', 'TEXT NULL');
 
   // Seed requested site admin (email: Admin, password: Admin)
   const [adminRows] = await pool.query('SELECT id FROM users WHERE email = ?', ['Admin']);
@@ -506,7 +539,6 @@ app.post('/api/groups/:id/invite', authMiddleware, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// Invited user accepts -> moves to 'pending' for admin/moderator approval
 app.post('/api/groups/:id/request-join', authMiddleware, async (req, res, next) => {
   try {
     const groupId = Number(req.params.id);
@@ -539,7 +571,7 @@ app.post('/api/groups/:id/members/:userId/decision', authMiddleware, async (req,
   try {
     const groupId = Number(req.params.id);
     const targetUserId = Number(req.params.userId);
-    const { action, role } = req.body; // 'approve' | 'remove' | 'set_role'
+    const { action, role } = req.body;
 
     const [actorRows] = await pool.query(
       "SELECT role FROM group_members WHERE group_id = ? AND user_id = ? AND status = 'approved'",
@@ -576,7 +608,6 @@ app.post('/api/posts', authMiddleware, async (req, res, next) => {
     );
     const postId = result.insertId;
 
-    // Tags: friends only
     for (const uid of taggedUserIds) {
       const [fr] = await pool.query(
         "SELECT 1 FROM friendships WHERE ((user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)) AND status = 'accepted'",
@@ -587,7 +618,6 @@ app.post('/api/posts', authMiddleware, async (req, res, next) => {
       }
     }
 
-    // Mentions: allowed for non-friends if user hasn't disabled mentions
     for (const uid of mentionedUserIds) {
       const [uRows] = await pool.query('SELECT allow_non_friend_mentions FROM users WHERE id = ?', [uid]);
       if (uRows[0]?.allow_non_friend_mentions) {
@@ -803,7 +833,6 @@ app.get('/api/conversations/:id/typing', authMiddleware, async (req, res, next) 
 
 app.get('/api/conversations/:id/messages', authMiddleware, async (req, res, next) => {
   try {
-    // Returns metadata/URLs only; client controls lazy loading without auto-downloading/playing on open
     const [rows] = await pool.query(
       `SELECT id, conversation_id, sender_id, body, media_url, media_type, is_e2ee, envelope_json, created_at
        FROM messages WHERE conversation_id = ? ORDER BY created_at ASC`,
