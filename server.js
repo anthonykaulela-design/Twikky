@@ -1,9 +1,10 @@
 /**
  * server.js
  * Full standalone Express server for:
+ *  - CORS + OPTIONS preflight support for Cloudflare Workers -> Render calls
  *  - Accurate online/offline presence (UTC + TTL + optional TiDB Cloud/MySQL)
- *  - Range-request (206) voice-note streaming & upload
- *  - Cache-safe API responses & structured error handling
+ *  - Range-request (206) voice-note streaming & Base64 upload
+ *  - Messages endpoints (/api/messages/:roomId) + cache-safe error handling
  */
 
 "use strict";
@@ -19,7 +20,7 @@ let mysql = null;
 try {
   mysql = require("mysql2/promise");
 } catch (_) {
-  // mysql2 not installed; in-memory presence store will be used
+  // mysql2 not installed; in-memory stores will be used
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -33,8 +34,42 @@ const MAX_AUDIO_BYTES = Number(process.env.MAX_AUDIO_BYTES || 15 * 1024 * 1024);
 fs.mkdirSync(VOICE_NOTES_DIR, { recursive: true });
 fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 
+const ALLOWED_ORIGINS = new Set([
+  "https://twikky.tebogoanthony455.workers.dev",
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+]);
+
 const app = express();
 app.disable("x-powered-by");
+
+// ---------------------------------------------------------------------------
+// CORS & Preflight (MUST come before body parsers, auth, and routes)
+// ---------------------------------------------------------------------------
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  const isAllowed =
+    origin &&
+    (ALLOWED_ORIGINS.has(origin) ||
+      /^https:\/\/[a-z0-9-]+\.tebogoanthony455\.workers\.dev$/i.test(origin));
+
+  if (isAllowed) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Authorization, Cache-Control, Pragma, X-User-Id"
+    );
+  }
+
+  if (req.method === "OPTIONS") {
+    return res.status(204).end();
+  }
+
+  return next();
+});
 
 // ---------------------------------------------------------------------------
 // Middleware
@@ -42,18 +77,16 @@ app.disable("x-powered-by");
 app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: false }));
 
-// Basic CORS / security headers for multi-page & API calls
 app.use((req, res, next) => {
-  res.set("X-Content-Type-Options", "nosniff");
-  res.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   if (req.path.startsWith("/api/")) {
-    res.set("Cache-Control", "no-store, no-cache, must-revalidate, private");
-    res.set("Pragma", "no-cache");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    res.setHeader("Pragma", "no-cache");
   }
   next();
 });
 
-// Lightweight session/user resolver (replace with your JWT/cookie/session auth)
 function attachUser(req, _res, next) {
   const headerUserId = req.header("x-user-id");
   const bodyUserId = req.body && req.body.userId;
@@ -68,6 +101,7 @@ app.use(attachUser);
 // Presence Store (TiDB Cloud / MySQL with automatic in-memory fallback)
 // ---------------------------------------------------------------------------
 const memoryPresence = new Map(); // userId -> { userId, lastSeenEpochMs, explicitOffline }
+const messagesByRoom = new Map(); // roomId -> Array<Message>
 let dbPool = null;
 
 async function initPresenceDb() {
@@ -234,6 +268,42 @@ app.get("/api/presence", async (req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
+// Messages Routes (supports /api/messages/90001)
+// ---------------------------------------------------------------------------
+app.get("/api/messages/:roomId", (req, res) => {
+  const roomId = String(req.params.roomId || "").trim();
+  if (!roomId) {
+    return res.status(400).json({ ok: false, error: "Invalid roomId" });
+  }
+  const messages = messagesByRoom.get(roomId) || [];
+  return res.json({ ok: true, roomId, messages });
+});
+
+app.post("/api/messages/:roomId", (req, res) => {
+  const roomId = String(req.params.roomId || "").trim();
+  if (!roomId) {
+    return res.status(400).json({ ok: false, error: "Invalid roomId" });
+  }
+
+  const body = req.body || {};
+  const msg = {
+    id: crypto.randomBytes(10).toString("hex"),
+    roomId,
+    senderId: (req.user && req.user.id) || String(body.senderId || "anonymous"),
+    text: typeof body.text === "string" ? body.text : "",
+    voiceNoteUrl: typeof body.voiceNoteUrl === "string" ? body.voiceNoteUrl : null,
+    mimeType: typeof body.mimeType === "string" ? body.mimeType : null,
+    createdAtUtc: new Date().toISOString(),
+  };
+
+  const list = messagesByRoom.get(roomId) || [];
+  list.push(msg);
+  messagesByRoom.set(roomId, list);
+
+  return res.status(201).json({ ok: true, message: msg });
+});
+
+// ---------------------------------------------------------------------------
 // Voice Note Upload (Base64 / Data URL) & Byte-Range Streaming
 // ---------------------------------------------------------------------------
 const MIME_TO_EXT = {
@@ -285,7 +355,6 @@ app.post("/api/voice-notes", (req, res) => {
   });
 });
 
-// Range-capable streaming route (prevents browsers from aborting mid-note)
 app.get("/voice-notes/:filename", (req, res) => {
   const safeName = path.basename(req.params.filename);
   if (safeName !== req.params.filename || !/^[a-zA-Z0-9._-]+$/.test(safeName)) {
@@ -302,19 +371,19 @@ app.get("/voice-notes/:filename", (req, res) => {
   const ext = path.extname(safeName).toLowerCase();
   const contentType = EXT_TO_MIME[ext] || "application/octet-stream";
 
-  res.set("Accept-Ranges", "bytes");
-  res.set("Content-Type", contentType);
-  res.set("Cache-Control", "public, max-age=31536000, immutable");
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Content-Type", contentType);
+  res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
 
   const rangeHeader = req.headers.range;
   if (!rangeHeader) {
-    res.set("Content-Length", String(totalSize));
+    res.setHeader("Content-Length", String(totalSize));
     return fs.createReadStream(filePath).pipe(res);
   }
 
   const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
   if (!match) {
-    res.set("Content-Range", `bytes */${totalSize}`);
+    res.setHeader("Content-Range", `bytes */${totalSize}`);
     return res.status(416).end();
   }
 
@@ -322,14 +391,14 @@ app.get("/voice-notes/:filename", (req, res) => {
   const end = match[2] ? Number(match[2]) : totalSize - 1;
 
   if (Number.isNaN(start) || Number.isNaN(end) || start > end || end >= totalSize) {
-    res.set("Content-Range", `bytes */${totalSize}`);
+    res.setHeader("Content-Range", `bytes */${totalSize}`);
     return res.status(416).end();
   }
 
   const chunkSize = end - start + 1;
   res.status(206);
-  res.set("Content-Range", `bytes ${start}-${end}/${totalSize}`);
-  res.set("Content-Length", String(chunkSize));
+  res.setHeader("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+  res.setHeader("Content-Length", String(chunkSize));
 
   return fs.createReadStream(filePath, { start, end }).pipe(res);
 });
