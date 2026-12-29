@@ -10,10 +10,13 @@ const authRoutes = require('./routes/auth');
 const postRoutes = require('./routes/posts');
 const reactionRoutes = require('./routes/reactions');
 const friendRoutes = require('./routes/friends');
+const followRoutes = require('./routes/follows');
+const userRoutes = require('./routes/users');
 const messageRoutes = require('./routes/messages');
 const uploadRoutes = require('./routes/upload');
 const storyRoutes = require('./routes/stories');
 const groupRoutes = require('./routes/groups');
+const searchRoutes = require('./routes/search');
 
 const app = express();
 
@@ -69,10 +72,13 @@ app.use('/api/auth', authRoutes);
 app.use('/api/posts', postRoutes);
 app.use('/api/reactions', reactionRoutes);
 app.use('/api/friends', friendRoutes);
+app.use('/api/follows', followRoutes);
+app.use('/api/users', userRoutes);
 app.use('/api/messages', messageRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/stories', storyRoutes);
 app.use('/api/groups', groupRoutes);
+app.use('/api/search', searchRoutes);
 
 // 404 handler
 app.use((_req, res) => {
@@ -93,9 +99,6 @@ app.use((err, _req, res, _next) => {
   console.error('Unhandled server error:', err);
   return res.status(500).json({ error: 'Internal server error.' });
 });
-const searchRoutes = require('./routes/search');
-// ...
-app.use('/api/search', searchRoutes);
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
