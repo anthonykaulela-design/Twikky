@@ -12,8 +12,18 @@
     "cros": "^1.1.0",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
+    "firebase-admin": "^14.7.0",
     "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.3",
-    "morgan": "^1.12.1"
+    "morgan": "^1.12.1",
+    "mysql2": "^3.27.0"
+  },
+  "description": "1. Install dependencies: `npm install` 2. Set environment variables:    - `PORT` (Render sets `10000`)    - `JWT_SECRET`    - `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_SSL=true` (for TiDB Cloud)    - `ADMIN_EMAIL=Admin`    - `ADMIN_PASSWORD=Admin` 3. Start: `npm start`",
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "nodemon": "^3.1.15"
   }
 }
