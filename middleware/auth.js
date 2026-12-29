@@ -1,22 +1,17 @@
 const jwt = require('jsonwebtoken');
-const JWT_SECRET = process.env.JWT_SECRET || 'twikky_dev_secret_change_me';
 
-function auth(req, res, next) {
-  const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
-  if (!token) return res.status(401).json({ error: 'Unauthorized' });
+module.exports = function requireAuth(req, res, next) {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Authentication required. Please log in to Twikky.' });
+  }
 
+  const token = header.split(' ')[1];
   try {
-    req.user = jwt.verify(token, JWT_SECRET);
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = decoded; // { id, email, firstName, lastName }
     next();
   } catch {
-    res.status(401).json({ error: 'Invalid token' });
+    return res.status(401).json({ error: 'Invalid or expired session token.' });
   }
-}
-
-// Works whether a route uses `require('../middleware/auth')` OR `const { auth, JWT_SECRET } = require('../middleware/auth')`
-auth.auth = auth;
-auth.JWT_SECRET = JWT_SECRET;
-module.exports = auth;
-
-module.exports = { pool, initDB };
+};
