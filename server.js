@@ -14,28 +14,36 @@ app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '25mb' }));
 
 // ============================================================================
-// 1. TiDB CLOUD / MYSQL CONNECTION POOL (SSL enabled for TiDB Serverless)
+// 1. TiDB CLOUD / MYSQL CONNECTION POOL (STRICTLY FROM RENDER .ENV)
 // ============================================================================
+function getRequiredEnv(name) {
+  const val = process.env[name];
+  if (!val || !String(val).trim()) {
+    throw new Error(`Missing required Render environment variable: ${name}`);
+  }
+  return String(val).trim();
+}
+
 const pool = mysql.createPool({
-  host: process.env.TIDB_HOST || process.env.DB_HOST || 'localhost',
-  port: Number(process.env.TIDB_PORT || process.env.DB_PORT || 4000),
-  user: process.env.TIDB_USER || process.env.DB_USER || 'root',
-  password: process.env.TIDB_PASSWORD || process.env.DB_PASSWORD || '',
-  database: process.env.TIDB_DATABASE || process.env.DB_NAME || 'twikky',
+  host: getRequiredEnv('TIDB_HOST'),
+  port: Number(process.env.TIDB_PORT || 4000),
+  user: getRequiredEnv('TIDB_USER'),
+  password: getRequiredEnv('TIDB_PASSWORD'),
+  database: getRequiredEnv('TIDB_DATABASE'),
   waitForConnections: true,
   connectionLimit: 12,
   queueLimit: 0,
   charset: 'utf8mb4',
   ssl:
-    String(process.env.TIDB_ENABLE_SSL || 'true').toLowerCase() === 'true'
+    String(process.env.TIDB_ENABLE_SSL || 'true').toLowerCase() !== 'false'
       ? { minVersion: 'TLSv1.2', rejectUnauthorized: true }
       : undefined,
 });
 
-const JWT_SECRET = process.env.JWT_SECRET || 'twikky-dev-secret-change-in-prod';
+const JWT_SECRET = getRequiredEnv('JWT_SECRET');
 
 // ============================================================================
-// 2. AUTH & CRYPTO HELPERS (PBKDF2 + HMAC-SHA256 stateless token)
+// 2. AUTH & CRYPTO HELPERS (SCRYPT + HMAC-SHA256 stateless token)
 // ============================================================================
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -127,325 +135,330 @@ async function createNotification({ recipientId, actorId = null, actorType = 'us
 // ============================================================================
 // 3. TiDB-SAFE SCHEMA INITIALIZATION (Idempotent DDL)
 // ============================================================================
-async function ensureColumn(table, column, definition) {
-  const [cols] = await pool.query(
+async function ensureColumn(conn, table, column, definition) {
+  const [cols] = await conn.query(
     `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
     [table, column]
   );
   if (!cols.length) {
-    await pool.query(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    await conn.query(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 }
 
 async function initSchema() {
-  const statements = [
-    `CREATE TABLE IF NOT EXISTS users (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      email VARCHAR(190) NOT NULL UNIQUE,
-      password_hash VARCHAR(255) NOT NULL,
-      first_name VARCHAR(100) NOT NULL,
-      last_name VARCHAR(100) NOT NULL,
-      phone VARCHAR(40) DEFAULT NULL,
-      bio TEXT,
-      about TEXT,
-      school VARCHAR(160) DEFAULT NULL,
-      university VARCHAR(160) DEFAULT NULL,
-      relationship_status VARCHAR(80) DEFAULT NULL,
-      avatar_url LONGTEXT,
-      cover_url LONGTEXT,
-      role VARCHAR(32) NOT NULL DEFAULT 'user',
-      is_active TINYINT(1) NOT NULL DEFAULT 1,
-      is_online TINYINT(1) NOT NULL DEFAULT 0,
-      last_seen_at TIMESTAMP NULL DEFAULT NULL,
-      stats_visibility VARCHAR(24) NOT NULL DEFAULT 'everyone',
-      allow_mentions_timeline TINYINT(1) NOT NULL DEFAULT 1,
-      active_page_id BIGINT UNSIGNED DEFAULT NULL,
-      contacts_consent TINYINT(1) DEFAULT NULL,
-      referral_code VARCHAR(40) DEFAULT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_users_role (role),
-      INDEX idx_users_active (is_active)
-    )`,
-    `CREATE TABLE IF NOT EXISTS system_config (
-      config_key VARCHAR(100) PRIMARY KEY,
-      config_value TEXT NOT NULL,
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS pages (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      owner_id BIGINT UNSIGNED NOT NULL,
-      name VARCHAR(180) NOT NULL,
-      category VARCHAR(100) NOT NULL DEFAULT 'Community',
-      bio TEXT,
-      website VARCHAR(255) DEFAULT NULL,
-      phone VARCHAR(60) DEFAULT NULL,
-      email VARCHAR(190) DEFAULT NULL,
-      location VARCHAR(180) DEFAULT NULL,
-      avatar_url LONGTEXT,
-      cover_url LONGTEXT,
-      is_published TINYINT(1) NOT NULL DEFAULT 1,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_pages_owner (owner_id),
-      INDEX idx_pages_name (name)
-    )`,
-    `CREATE TABLE IF NOT EXISTS page_followers (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      page_id BIGINT UNSIGNED NOT NULL,
-      user_id BIGINT UNSIGNED NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_page_follower (page_id, user_id),
-      INDEX idx_page_followers_user (user_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS groups_table (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      creator_id BIGINT UNSIGNED NOT NULL,
-      name VARCHAR(180) NOT NULL,
-      description TEXT,
-      privacy VARCHAR(24) NOT NULL DEFAULT 'public',
-      require_approval TINYINT(1) NOT NULL DEFAULT 1,
-      cover_url LONGTEXT,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_groups_creator (creator_id),
-      INDEX idx_groups_name (name)
-    )`,
-    `CREATE TABLE IF NOT EXISTS group_members (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      group_id BIGINT UNSIGNED NOT NULL,
-      user_id BIGINT UNSIGNED NOT NULL,
-      role ENUM('admin','moderator','member') NOT NULL DEFAULT 'member',
-      status ENUM('invited','pending','approved') NOT NULL DEFAULT 'pending',
-      invited_by BIGINT UNSIGNED DEFAULT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_group_member (group_id, user_id),
-      INDEX idx_group_members_status (group_id, status)
-    )`,
-    `CREATE TABLE IF NOT EXISTS posts (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      author_id BIGINT UNSIGNED NOT NULL,
-      author_type ENUM('user','page') NOT NULL DEFAULT 'user',
-      page_id BIGINT UNSIGNED DEFAULT NULL,
-      group_id BIGINT UNSIGNED DEFAULT NULL,
-      content LONGTEXT,
-      media_url LONGTEXT,
-      media_type VARCHAR(32) DEFAULT NULL,
-      privacy VARCHAR(24) NOT NULL DEFAULT 'public',
-      shared_post_id BIGINT UNSIGNED DEFAULT NULL,
-      is_removed TINYINT(1) NOT NULL DEFAULT 0,
-      removed_reason VARCHAR(255) DEFAULT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_posts_author (author_id, author_type),
-      INDEX idx_posts_page (page_id),
-      INDEX idx_posts_group (group_id),
-      INDEX idx_posts_created (created_at)
-    )`,
-    `CREATE TABLE IF NOT EXISTS post_tags (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      post_id BIGINT UNSIGNED NOT NULL,
-      tagged_user_id BIGINT UNSIGNED NOT NULL,
-      tag_type ENUM('friend_tag','mention') NOT NULL DEFAULT 'friend_tag',
-      show_on_timeline TINYINT(1) NOT NULL DEFAULT 1,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_post_tag (post_id, tagged_user_id, tag_type),
-      INDEX idx_post_tags_user (tagged_user_id, show_on_timeline)
-    )`,
-    `CREATE TABLE IF NOT EXISTS post_reactions (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      post_id BIGINT UNSIGNED NOT NULL,
-      user_id BIGINT UNSIGNED NOT NULL,
-      reaction_type VARCHAR(32) NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_post_reaction (post_id, user_id),
-      INDEX idx_post_reactions_user (user_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS comments (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      post_id BIGINT UNSIGNED NOT NULL,
-      user_id BIGINT UNSIGNED NOT NULL,
-      parent_comment_id BIGINT UNSIGNED DEFAULT NULL,
-      content TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_comments_post (post_id),
-      INDEX idx_comments_parent (parent_comment_id),
-      INDEX idx_comments_user (user_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS comment_reactions (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      comment_id BIGINT UNSIGNED NOT NULL,
-      user_id BIGINT UNSIGNED NOT NULL,
-      reaction_type VARCHAR(32) NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_comment_reaction (comment_id, user_id),
-      INDEX idx_comment_reactions_user (user_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS stories (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      user_id BIGINT UNSIGNED NOT NULL,
-      media_url LONGTEXT NOT NULL,
-      media_type VARCHAR(32) NOT NULL DEFAULT 'image',
-      caption VARCHAR(255) DEFAULT NULL,
-      expires_at TIMESTAMP NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_stories_user (user_id),
-      INDEX idx_stories_expires (expires_at)
-    )`,
-    `CREATE TABLE IF NOT EXISTS story_views (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      story_id BIGINT UNSIGNED NOT NULL,
-      viewer_id BIGINT UNSIGNED NOT NULL,
-      viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_story_viewer (story_id, viewer_id),
-      INDEX idx_story_views_story (story_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS friendships (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      requester_id BIGINT UNSIGNED NOT NULL,
-      receiver_id BIGINT UNSIGNED NOT NULL,
-      status ENUM('pending','accepted','declined') NOT NULL DEFAULT 'pending',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_friend_req (requester_id, status),
-      INDEX idx_friend_rec (receiver_id, status)
-    )`,
-    `CREATE TABLE IF NOT EXISTS follows (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      follower_id BIGINT UNSIGNED NOT NULL,
-      following_id BIGINT UNSIGNED NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_follow (follower_id, following_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS blocks (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      blocker_id BIGINT UNSIGNED NOT NULL,
-      blocked_id BIGINT UNSIGNED NOT NULL,
-      block_type ENUM('profile','messages') NOT NULL DEFAULT 'profile',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_block (blocker_id, blocked_id, block_type)
-    )`,
-    `CREATE TABLE IF NOT EXISTS conversations (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      title VARCHAR(180) DEFAULT NULL,
-      is_group TINYINT(1) NOT NULL DEFAULT 0,
-      e2ee_enabled TINYINT(1) NOT NULL DEFAULT 1,
-      created_by BIGINT UNSIGNED NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS conversation_members (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      conversation_id BIGINT UNSIGNED NOT NULL,
-      user_id BIGINT UNSIGNED NOT NULL,
-      role ENUM('admin','member') NOT NULL DEFAULT 'member',
-      joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_conv_member (conversation_id, user_id),
-      INDEX idx_conv_members_user (user_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS messages (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      conversation_id BIGINT UNSIGNED NOT NULL,
-      sender_id BIGINT UNSIGNED NOT NULL,
-      recipient_id BIGINT UNSIGNED DEFAULT NULL,
-      message_type ENUM('text','image','voice_note','video_note','call_log') NOT NULL DEFAULT 'text',
-      body LONGTEXT,
-      ciphertext LONGTEXT,
-      iv VARCHAR(128) DEFAULT NULL,
-      media_url LONGTEXT,
-      duration_sec INT DEFAULT NULL,
-      is_read TINYINT(1) NOT NULL DEFAULT 0,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_messages_conv (conversation_id, created_at),
-      INDEX idx_messages_sender (sender_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS call_sessions (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      conversation_id BIGINT UNSIGNED NOT NULL,
-      caller_id BIGINT UNSIGNED NOT NULL,
-      call_type ENUM('voice','video') NOT NULL DEFAULT 'voice',
-      status ENUM('ringing','active','ended','declined') NOT NULL DEFAULT 'ringing',
-      started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      ended_at TIMESTAMP NULL DEFAULT NULL,
-      INDEX idx_calls_conv (conversation_id, status)
-    )`,
-    `CREATE TABLE IF NOT EXISTS notifications (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      recipient_id BIGINT UNSIGNED NOT NULL,
-      actor_id BIGINT UNSIGNED DEFAULT NULL,
-      actor_type ENUM('user','page','system') NOT NULL DEFAULT 'user',
-      event_type VARCHAR(64) NOT NULL,
-      post_id BIGINT UNSIGNED DEFAULT NULL,
-      comment_id BIGINT UNSIGNED DEFAULT NULL,
-      page_id BIGINT UNSIGNED DEFAULT NULL,
-      group_id BIGINT UNSIGNED DEFAULT NULL,
-      message VARCHAR(500) NOT NULL,
-      is_read TINYINT(1) NOT NULL DEFAULT 0,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_notif_recipient (recipient_id, is_read, created_at)
-    )`,
-    `CREATE TABLE IF NOT EXISTS reports (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      reporter_id BIGINT UNSIGNED NOT NULL,
-      target_type ENUM('post','user','page','group_post') NOT NULL,
-      target_id BIGINT UNSIGNED NOT NULL,
-      group_id BIGINT UNSIGNED DEFAULT NULL,
-      reason VARCHAR(255) NOT NULL,
-      details TEXT,
-      status ENUM('pending','reviewed','action_taken','dismissed') NOT NULL DEFAULT 'pending',
-      resolution_note VARCHAR(255) DEFAULT NULL,
-      reviewed_by VARCHAR(100) DEFAULT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_reports_status (status, created_at),
-      INDEX idx_reports_group (group_id, status)
-    )`,
-    `CREATE TABLE IF NOT EXISTS user_contacts (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      owner_id BIGINT UNSIGNED NOT NULL,
-      contact_name VARCHAR(160) DEFAULT NULL,
-      contact_email VARCHAR(190) DEFAULT NULL,
-      contact_phone VARCHAR(60) DEFAULT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_contacts_owner (owner_id)
-    )`,
-  ];
+  const conn = await pool.getConnection();
+  try {
+    await conn.query('SET FOREIGN_KEY_CHECKS = 0');
 
-  for (const sql of statements) {
-    await pool.query(sql);
-  }
+    const statements = [
+      `CREATE TABLE IF NOT EXISTS users (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        email VARCHAR(190) NOT NULL UNIQUE,
+        password_hash VARCHAR(255) NOT NULL,
+        first_name VARCHAR(100) NOT NULL,
+        last_name VARCHAR(100) NOT NULL,
+        phone VARCHAR(40) DEFAULT NULL,
+        bio TEXT,
+        about TEXT,
+        school VARCHAR(160) DEFAULT NULL,
+        university VARCHAR(160) DEFAULT NULL,
+        relationship_status VARCHAR(80) DEFAULT NULL,
+        avatar_url LONGTEXT,
+        cover_url LONGTEXT,
+        role VARCHAR(32) NOT NULL DEFAULT 'user',
+        is_active TINYINT(1) NOT NULL DEFAULT 1,
+        is_online TINYINT(1) NOT NULL DEFAULT 0,
+        last_seen_at TIMESTAMP NULL DEFAULT NULL,
+        stats_visibility VARCHAR(24) NOT NULL DEFAULT 'everyone',
+        allow_mentions_timeline TINYINT(1) NOT NULL DEFAULT 1,
+        active_page_id BIGINT UNSIGNED DEFAULT NULL,
+        contacts_consent TINYINT(1) DEFAULT NULL,
+        referral_code VARCHAR(40) DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_users_role (role),
+        INDEX idx_users_active (is_active)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS system_config (
+        config_key VARCHAR(100) PRIMARY KEY,
+        config_value TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS pages (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        owner_id BIGINT UNSIGNED NOT NULL,
+        name VARCHAR(180) NOT NULL,
+        category VARCHAR(100) NOT NULL DEFAULT 'Community',
+        bio TEXT,
+        website VARCHAR(255) DEFAULT NULL,
+        phone VARCHAR(60) DEFAULT NULL,
+        email VARCHAR(190) DEFAULT NULL,
+        location VARCHAR(180) DEFAULT NULL,
+        avatar_url LONGTEXT,
+        cover_url LONGTEXT,
+        is_published TINYINT(1) NOT NULL DEFAULT 1,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_pages_owner (owner_id),
+        INDEX idx_pages_name (name)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS page_followers (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        page_id BIGINT UNSIGNED NOT NULL,
+        user_id BIGINT UNSIGNED NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_page_follower (page_id, user_id),
+        INDEX idx_page_followers_user (user_id)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS groups_table (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        creator_id BIGINT UNSIGNED NOT NULL,
+        name VARCHAR(180) NOT NULL,
+        description TEXT,
+        privacy VARCHAR(24) NOT NULL DEFAULT 'public',
+        require_approval TINYINT(1) NOT NULL DEFAULT 1,
+        cover_url LONGTEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_groups_creator (creator_id),
+        INDEX idx_groups_name (name)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS group_members (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id BIGINT UNSIGNED NOT NULL,
+        user_id BIGINT UNSIGNED NOT NULL,
+        role ENUM('admin','moderator','member') NOT NULL DEFAULT 'member',
+        status ENUM('invited','pending','approved') NOT NULL DEFAULT 'pending',
+        invited_by BIGINT UNSIGNED DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_group_member (group_id, user_id),
+        INDEX idx_group_members_status (group_id, status)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS posts (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        author_id BIGINT UNSIGNED NOT NULL,
+        author_type ENUM('user','page') NOT NULL DEFAULT 'user',
+        page_id BIGINT UNSIGNED DEFAULT NULL,
+        group_id BIGINT UNSIGNED DEFAULT NULL,
+        content LONGTEXT,
+        media_url LONGTEXT,
+        media_type VARCHAR(32) DEFAULT NULL,
+        privacy VARCHAR(24) NOT NULL DEFAULT 'public',
+        shared_post_id BIGINT UNSIGNED DEFAULT NULL,
+        is_removed TINYINT(1) NOT NULL DEFAULT 0,
+        removed_reason VARCHAR(255) DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_posts_author (author_id, author_type),
+        INDEX idx_posts_page (page_id),
+        INDEX idx_posts_group (group_id),
+        INDEX idx_posts_created (created_at)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS post_tags (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        post_id BIGINT UNSIGNED NOT NULL,
+        tagged_user_id BIGINT UNSIGNED NOT NULL,
+        tag_type ENUM('friend_tag','mention') NOT NULL DEFAULT 'friend_tag',
+        show_on_timeline TINYINT(1) NOT NULL DEFAULT 1,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_post_tag (post_id, tagged_user_id, tag_type),
+        INDEX idx_post_tags_user (tagged_user_id, show_on_timeline)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS post_reactions (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        post_id BIGINT UNSIGNED NOT NULL,
+        user_id BIGINT UNSIGNED NOT NULL,
+        reaction_type VARCHAR(32) NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_post_reaction (post_id, user_id),
+        INDEX idx_post_reactions_user (user_id)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS comments (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        post_id BIGINT UNSIGNED NOT NULL,
+        user_id BIGINT UNSIGNED NOT NULL,
+        parent_comment_id BIGINT UNSIGNED DEFAULT NULL,
+        content TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_comments_post (post_id),
+        INDEX idx_comments_parent (parent_comment_id),
+        INDEX idx_comments_user (user_id)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS comment_reactions (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        comment_id BIGINT UNSIGNED NOT NULL,
+        user_id BIGINT UNSIGNED NOT NULL,
+        reaction_type VARCHAR(32) NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_comment_reaction (comment_id, user_id),
+        INDEX idx_comment_reactions_user (user_id)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS stories (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        user_id BIGINT UNSIGNED NOT NULL,
+        media_url LONGTEXT NOT NULL,
+        media_type VARCHAR(32) NOT NULL DEFAULT 'image',
+        caption VARCHAR(255) DEFAULT NULL,
+        expires_at TIMESTAMP NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_stories_user (user_id),
+        INDEX idx_stories_expires (expires_at)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS story_views (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        story_id BIGINT UNSIGNED NOT NULL,
+        viewer_id BIGINT UNSIGNED NOT NULL,
+        viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_story_viewer (story_id, viewer_id),
+        INDEX idx_story_views_story (story_id)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS friendships (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        requester_id BIGINT UNSIGNED NOT NULL,
+        receiver_id BIGINT UNSIGNED NOT NULL,
+        status ENUM('pending','accepted','declined') NOT NULL DEFAULT 'pending',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_friend_req (requester_id, status),
+        INDEX idx_friend_rec (receiver_id, status)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS follows (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        follower_id BIGINT UNSIGNED NOT NULL,
+        following_id BIGINT UNSIGNED NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_follow (follower_id, following_id)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS blocks (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        blocker_id BIGINT UNSIGNED NOT NULL,
+        blocked_id BIGINT UNSIGNED NOT NULL,
+        block_type ENUM('profile','messages') NOT NULL DEFAULT 'profile',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_block (blocker_id, blocked_id, block_type)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS conversations (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        title VARCHAR(180) DEFAULT NULL,
+        is_group TINYINT(1) NOT NULL DEFAULT 0,
+        e2ee_enabled TINYINT(1) NOT NULL DEFAULT 1,
+        created_by BIGINT UNSIGNED NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS conversation_members (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        conversation_id BIGINT UNSIGNED NOT NULL,
+        user_id BIGINT UNSIGNED NOT NULL,
+        role ENUM('admin','member') NOT NULL DEFAULT 'member',
+        joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_conv_member (conversation_id, user_id),
+        INDEX idx_conv_members_user (user_id)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS messages (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        conversation_id BIGINT UNSIGNED NOT NULL,
+        sender_id BIGINT UNSIGNED NOT NULL,
+        recipient_id BIGINT UNSIGNED DEFAULT NULL,
+        message_type ENUM('text','image','voice_note','video_note','call_log') NOT NULL DEFAULT 'text',
+        body LONGTEXT,
+        ciphertext LONGTEXT,
+        iv VARCHAR(128) DEFAULT NULL,
+        media_url LONGTEXT,
+        duration_sec INT DEFAULT NULL,
+        is_read TINYINT(1) NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_messages_conv (conversation_id, created_at),
+        INDEX idx_messages_sender (sender_id)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS call_sessions (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        conversation_id BIGINT UNSIGNED NOT NULL,
+        caller_id BIGINT UNSIGNED NOT NULL,
+        call_type ENUM('voice','video') NOT NULL DEFAULT 'voice',
+        status ENUM('ringing','active','ended','declined') NOT NULL DEFAULT 'ringing',
+        started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        ended_at TIMESTAMP NULL DEFAULT NULL,
+        INDEX idx_calls_conv (conversation_id, status)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS notifications (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        recipient_id BIGINT UNSIGNED NOT NULL,
+        actor_id BIGINT UNSIGNED DEFAULT NULL,
+        actor_type ENUM('user','page','system') NOT NULL DEFAULT 'user',
+        event_type VARCHAR(64) NOT NULL,
+        post_id BIGINT UNSIGNED DEFAULT NULL,
+        comment_id BIGINT UNSIGNED DEFAULT NULL,
+        page_id BIGINT UNSIGNED DEFAULT NULL,
+        group_id BIGINT UNSIGNED DEFAULT NULL,
+        message VARCHAR(500) NOT NULL,
+        is_read TINYINT(1) NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_notif_recipient (recipient_id, is_read, created_at)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS reports (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        reporter_id BIGINT UNSIGNED NOT NULL,
+        target_type ENUM('post','user','page','group_post') NOT NULL,
+        target_id BIGINT UNSIGNED NOT NULL,
+        group_id BIGINT UNSIGNED DEFAULT NULL,
+        reason VARCHAR(255) NOT NULL,
+        details TEXT,
+        status ENUM('pending','reviewed','action_taken','dismissed') NOT NULL DEFAULT 'pending',
+        resolution_note VARCHAR(255) DEFAULT NULL,
+        reviewed_by VARCHAR(100) DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_reports_status (status, created_at),
+        INDEX idx_reports_group (group_id, status)
+      ) CHARACTER SET utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS user_contacts (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        owner_id BIGINT UNSIGNED NOT NULL,
+        contact_name VARCHAR(160) DEFAULT NULL,
+        contact_email VARCHAR(190) DEFAULT NULL,
+        contact_phone VARCHAR(60) DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_contacts_owner (owner_id)
+      ) CHARACTER SET utf8mb4`,
+    ];
 
-  // Safe migrations for existing tables
-  await ensureColumn('users', 'role', "VARCHAR(32) NOT NULL DEFAULT 'user'");
-  await ensureColumn('users', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
-  await ensureColumn('users', 'allow_mentions_timeline', 'TINYINT(1) NOT NULL DEFAULT 1');
-  await ensureColumn('users', 'active_page_id', 'BIGINT UNSIGNED DEFAULT NULL');
-  await ensureColumn('posts', 'author_type', "ENUM('user','page') NOT NULL DEFAULT 'user'");
-  await ensureColumn('posts', 'page_id', 'BIGINT UNSIGNED DEFAULT NULL');
-  await ensureColumn('posts', 'group_id', 'BIGINT UNSIGNED DEFAULT NULL');
-  await ensureColumn('posts', 'is_removed', 'TINYINT(1) NOT NULL DEFAULT 0');
-  await ensureColumn('posts', 'removed_reason', 'VARCHAR(255) DEFAULT NULL');
-  await ensureColumn('comments', 'parent_comment_id', 'BIGINT UNSIGNED DEFAULT NULL');
-  await ensureColumn('notifications', 'actor_id', 'BIGINT UNSIGNED DEFAULT NULL');
-  await ensureColumn('notifications', 'event_type', "VARCHAR(64) NOT NULL DEFAULT 'activity'");
-  await ensureColumn('notifications', 'page_id', 'BIGINT UNSIGNED DEFAULT NULL');
-  await ensureColumn('notifications', 'group_id', 'BIGINT UNSIGNED DEFAULT NULL');
+    for (const sql of statements) {
+      await conn.query(sql);
+    }
 
-  // Seed default system config
-  const defaults = [
-    ['platform_name', 'Twikky'],
-    ['maintenance_mode', 'false'],
-    ['allow_registrations', 'true'],
-    ['story_ttl_hours', '24'],
-    ['e2ee_default', 'true'],
-    ['referral_reward_usd', '0.50'],
-  ];
-  for (const [k, v] of defaults) {
-    await pool.query(
-      `INSERT INTO system_config (config_key, config_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE config_key = config_key`,
-      [k, v]
-    );
+    await ensureColumn(conn, 'users', 'role', "VARCHAR(32) NOT NULL DEFAULT 'user'");
+    await ensureColumn(conn, 'users', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn(conn, 'users', 'allow_mentions_timeline', 'TINYINT(1) NOT NULL DEFAULT 1');
+    await ensureColumn(conn, 'users', 'active_page_id', 'BIGINT UNSIGNED DEFAULT NULL');
+    await ensureColumn(conn, 'posts', 'author_type', "ENUM('user','page') NOT NULL DEFAULT 'user'");
+    await ensureColumn(conn, 'posts', 'page_id', 'BIGINT UNSIGNED DEFAULT NULL');
+    await ensureColumn(conn, 'posts', 'group_id', 'BIGINT UNSIGNED DEFAULT NULL');
+    await ensureColumn(conn, 'posts', 'is_removed', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await ensureColumn(conn, 'posts', 'removed_reason', 'VARCHAR(255) DEFAULT NULL');
+    await ensureColumn(conn, 'comments', 'parent_comment_id', 'BIGINT UNSIGNED DEFAULT NULL');
+    await ensureColumn(conn, 'notifications', 'actor_id', 'BIGINT UNSIGNED DEFAULT NULL');
+    await ensureColumn(conn, 'notifications', 'event_type', "VARCHAR(64) NOT NULL DEFAULT 'activity'");
+    await ensureColumn(conn, 'notifications', 'page_id', 'BIGINT UNSIGNED DEFAULT NULL');
+    await ensureColumn(conn, 'notifications', 'group_id', 'BIGINT UNSIGNED DEFAULT NULL');
+
+    const defaults = [
+      ['platform_name', 'Twikky'],
+      ['maintenance_mode', 'false'],
+      ['allow_registrations', 'true'],
+      ['story_ttl_hours', '24'],
+      ['e2ee_default', 'true'],
+      ['referral_reward_usd', '0.50'],
+    ];
+    for (const [k, v] of defaults) {
+      await conn.query(
+        `INSERT INTO system_config (config_key, config_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE config_key = config_key`,
+        [k, v]
+      );
+    }
+  } finally {
+    await conn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
+    conn.release();
   }
 }
 
 // ============================================================================
-// 4. WEBSOCKET REAL-TIME LAYER (Typing indicator + Facebook sound trigger,
-//    Group chat, E2EE relay, WebRTC Voice/Video Call signaling)
+// 4. WEBSOCKET REAL-TIME LAYER
 // ============================================================================
-const wsClients = new Map(); // userId -> Set<WebSocket>
+const wsClients = new Map();
 
 function broadcastToUser(userId, payload) {
   const sockets = wsClients.get(Number(userId));
@@ -546,7 +559,6 @@ app.post('/api/auth/register', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
-    // Dedicated Site Admin login: email "Admin", password "Admin"
     if (String(email).trim() === 'Admin' && String(password) === 'Admin') {
       const token = signToken({ id: 0, role: 'site_admin', isSiteAdmin: true });
       return res.json({
@@ -601,7 +613,7 @@ app.post('/api/auth/change-password', authMiddleware, async (req, res) => {
 
 app.post('/api/auth/switch-identity', authMiddleware, async (req, res) => {
   try {
-    const { pageId } = req.body; // null or 0 = switch back to personal profile
+    const { pageId } = req.body;
     const activePageId = pageId ? toInt(pageId) : null;
     if (activePageId) {
       const [pages] = await pool.query('SELECT id FROM pages WHERE id = ? AND owner_id = ? LIMIT 1', [activePageId, req.user.id]);
@@ -642,7 +654,7 @@ app.patch('/api/users/me', authMiddleware, async (req, res) => {
 });
 
 // ============================================================================
-// 6. PAGES (Facebook-style creation, following, acting as page, posting)
+// 6. PAGES
 // ============================================================================
 app.get('/api/pages', authMiddleware, async (req, res) => {
   try {
@@ -704,8 +716,7 @@ app.post('/api/pages/:pageId/follow', authMiddleware, async (req, res) => {
 });
 
 // ============================================================================
-// 7. GROUPS (Create, Roles: admin/moderator/member, Invite -> Accept before
-//    approval queue, Approve/Reject, Remove posts/members, Group post reports)
+// 7. GROUPS
 // ============================================================================
 app.get('/api/groups', authMiddleware, async (req, res) => {
   try {
@@ -754,7 +765,6 @@ app.post('/api/groups/:groupId/join', authMiddleware, async (req, res) => {
     const nextStatus = groups[0].require_approval ? 'pending' : 'approved';
 
     if (existing.length) {
-      // If user was invited, accepting moves them to pending (or approved if no approval needed)
       await pool.query('UPDATE group_members SET status = ? WHERE id = ?', [nextStatus, existing[0].id]);
     } else {
       await pool.query(
@@ -817,7 +827,7 @@ app.patch('/api/groups/:groupId/members/:userId', authMiddleware, async (req, re
   try {
     const groupId = toInt(req.params.groupId);
     const targetUserId = toInt(req.params.userId);
-    const { action, role } = req.body; // action: approve | reject | remove | set_role
+    const { action, role } = req.body;
 
     const [actorRows] = await pool.query(
       `SELECT role FROM group_members WHERE group_id = ? AND user_id = ? AND status = 'approved'`,
@@ -875,7 +885,7 @@ app.delete('/api/groups/:groupId/posts/:postId', authMiddleware, async (req, res
 });
 
 // ============================================================================
-// 8. POSTS, TAGGING (FRIENDS), MENTIONS (NON-FRIENDS), SHARING TO GROUPS
+// 8. POSTS, TAGGING, MENTIONS & SHARING
 // ============================================================================
 app.get('/api/posts/feed', authMiddleware, async (req, res) => {
   try {
@@ -938,7 +948,6 @@ app.post('/api/posts', authMiddleware, async (req, res) => {
     );
     const postId = ins.insertId;
 
-    // Friend tags (appear on friend's timeline unless they disabled it)
     for (const fid of Array.isArray(taggedFriendIds) ? taggedFriendIds : []) {
       const targetId = toInt(fid);
       if (!targetId || targetId === req.user.id) continue;
@@ -957,7 +966,6 @@ app.post('/api/posts', authMiddleware, async (req, res) => {
       });
     }
 
-    // Mentions (works for non-friends too; appears on timeline unless disabled)
     for (const mid of Array.isArray(mentionedUserIds) ? mentionedUserIds : []) {
       const targetId = toInt(mid);
       if (!targetId || targetId === req.user.id) continue;
@@ -995,8 +1003,7 @@ app.patch('/api/posts/:postId/tags/me', authMiddleware, async (req, res) => {
 });
 
 // ============================================================================
-// 9. REACTIONS & COMMENTS (Poster notified on reactions/comments;
-//    Commenter notified on replies & comment reactions)
+// 9. REACTIONS & COMMENTS
 // ============================================================================
 app.post('/api/reactions/:postId', authMiddleware, async (req, res) => {
   try {
@@ -1160,8 +1167,7 @@ app.get('/api/stories/:storyId/viewers', authMiddleware, async (req, res) => {
 });
 
 // ============================================================================
-// 11. CONVERSATIONS, GROUP CHATS, E2EE, WHATSAPP-STYLE SEARCH,
-//     VOICE/VIDEO NOTES (no auto-load), VOICE/VIDEO CALLS
+// 11. CONVERSATIONS, GROUP CHATS, E2EE, SEARCH, MEDIA & CALLS
 // ============================================================================
 app.get('/api/conversations', authMiddleware, async (req, res) => {
   const q = String(req.query.q || '').trim().toLowerCase();
@@ -1179,6 +1185,19 @@ app.get('/api/conversations', authMiddleware, async (req, res) => {
     ? rows.filter((r) => String(r.title || '').toLowerCase().includes(q) || String(r.last_message || '').toLowerCase().includes(q))
     : rows;
   res.json(filtered);
+});
+
+app.get('/api/conversations/search', authMiddleware, async (req, res) => {
+  const q = `%${String(req.query.q || '').trim()}%`;
+  const [rows] = await pool.query(
+    `SELECT m.id, m.conversation_id, m.sender_id, m.message_type, m.body, m.created_at
+     FROM messages m
+     JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
+     WHERE m.body LIKE ?
+     ORDER BY m.created_at DESC LIMIT 50`,
+    [req.user.id, q]
+  );
+  res.json(rows);
 });
 
 app.post('/api/conversations/group', authMiddleware, async (req, res) => {
@@ -1298,7 +1317,7 @@ app.get('/api/search', authMiddleware, async (req, res) => {
 });
 
 // ============================================================================
-// 13. REPORTING (Posts, Accounts/Users, Pages, Group Posts to Mods/Admins)
+// 13. REPORTING
 // ============================================================================
 app.post('/api/reports', authMiddleware, async (req, res) => {
   const { targetType, targetId, groupId = null, reason, details = '' } = req.body;
@@ -1329,7 +1348,7 @@ app.post('/api/reports', authMiddleware, async (req, res) => {
 });
 
 // ============================================================================
-// 14. SITE ADMIN DASHBOARD (Platform, Users, Content, Moderation, Reports, Config)
+// 14. SITE ADMIN DASHBOARD
 // ============================================================================
 app.get('/api/admin/overview', authMiddleware, requireSiteAdmin, async (req, res) => {
   const [[usersCnt]] = await pool.query('SELECT COUNT(*) AS total, SUM(is_active=1) AS active_users FROM users');
@@ -1337,13 +1356,7 @@ app.get('/api/admin/overview', authMiddleware, requireSiteAdmin, async (req, res
   const [[pagesCnt]] = await pool.query('SELECT COUNT(*) AS total FROM pages');
   const [[groupsCnt]] = await pool.query('SELECT COUNT(*) AS total FROM groups_table');
   const [[reportsCnt]] = await pool.query("SELECT COUNT(*) AS pending FROM reports WHERE status = 'pending'");
-  res.json({
-    users: usersCnt,
-    posts: postsCnt,
-    pages: pagesCnt,
-    groups: groupsCnt,
-    reports: reportsCnt,
-  });
+  res.json({ users: usersCnt, posts: postsCnt, pages: pagesCnt, groups: groupsCnt, reports: reportsCnt });
 });
 
 app.get('/api/admin/users', authMiddleware, requireSiteAdmin, async (req, res) => {
@@ -1418,7 +1431,7 @@ app.put('/api/admin/config', authMiddleware, requireSiteAdmin, async (req, res) 
 });
 
 // ============================================================================
-// 15. NOTIFICATIONS & RECOMMENDATIONS (PYMK safe query)
+// 15. NOTIFICATIONS & RECOMMENDATIONS
 // ============================================================================
 app.get('/api/notifications', authMiddleware, async (req, res) => {
   const [rows] = await pool.query(
