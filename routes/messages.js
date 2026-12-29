@@ -10,10 +10,12 @@ router.get('/:peerId', authMiddleware, async (req, res) => {
   try {
     const userId = Number(req.user.id);
     const peerId = Number(req.params.peerId);
-    if (!peerId) return res.status(400).json({ error: 'Invalid peer ID.' });
+    if (!peerId) {
+      return res.status(400).json({ error: 'Invalid peer ID.' });
+    }
 
     const blockState = await getBlockState(userId, peerId);
-    if (!userId || blockState.anyProfileBlock) {
+    if (blockState.anyProfileBlock) {
       return res.status(403).json({ error: 'Conversation unavailable.' });
     }
 
@@ -27,7 +29,8 @@ router.get('/:peerId', authMiddleware, async (req, res) => {
     );
 
     await db.query(
-      `UPDATE messages SET is_read = 1, read_at = NOW()
+      `UPDATE messages
+       SET is_read = 1, read_at = NOW()
        WHERE sender_id = ? AND receiver_id = ? AND is_read = 0`,
       [peerId, userId]
     );
@@ -39,7 +42,7 @@ router.get('/:peerId', authMiddleware, async (req, res) => {
   }
 });
 
-// POST /api/messages/:peerId — Send text, voice note, or video note
+// POST /api/messages/:peerId — Send text, live voice note, or live video note
 router.post('/:peerId', authMiddleware, async (req, res) => {
   try {
     const senderId = Number(req.user.id);
@@ -56,12 +59,16 @@ router.post('/:peerId', authMiddleware, async (req, res) => {
       return res.status(403).json({ error: 'You are blocked from sending messages to this user.' });
     }
 
-    const messageType = ['text', 'voice', 'video'].includes(req.body.messageType)
-      ? req.body.messageType
-      : 'text';
+    const rawType = req.body.messageType ?? req.body.message_type ?? 'text';
+    const messageType = ['text', 'voice', 'video'].includes(rawType) ? rawType : 'text';
+
     const body = String(req.body.body || '').trim();
-    const mediaUrl = req.body.mediaUrl ? String(req.body.mediaUrl).trim() : null;
-    const durationSec = req.body.durationSec ? Number(req.body.durationSec) : null;
+    const rawMediaUrl = req.body.mediaUrl ?? req.body.media_url ?? '';
+    const mediaUrl = String(rawMediaUrl || '').trim() || null;
+
+    const rawDuration = req.body.durationSec ?? req.body.duration_sec ?? null;
+    const durationNum = Number(rawDuration);
+    const durationSec = Number.isFinite(durationNum) && durationNum > 0 ? Math.round(durationNum) : null;
 
     if (messageType === 'text' && !body) {
       return res.status(400).json({ error: 'Message body is required.' });
@@ -70,17 +77,13 @@ router.post('/:peerId', authMiddleware, async (req, res) => {
       return res.status(400).json({ error: 'mediaUrl is required for voice or video notes.' });
     }
 
+    const fallbackBody =
+      messageType === 'voice' ? 'Voice note' : messageType === 'video' ? 'Video note' : '';
+
     const [result] = await db.query(
       `INSERT INTO messages (sender_id, receiver_id, body, message_type, media_url, duration_sec, is_read)
        VALUES (?, ?, ?, ?, ?, ?, 0)`,
-      [
-        senderId,
-        receiverId,
-        body || (messageType === 'voice' ? 'Voice note' : messageType === 'video' ? 'Video note' : ''),
-        messageType,
-        mediaUrl,
-        durationSec,
-      ]
+      [senderId, receiverId, body || fallbackBody, messageType, mediaUrl, durationSec]
     );
 
     const [rows] = await db.query(`SELECT * FROM messages WHERE id = ?`, [result.insertId]);
