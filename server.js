@@ -10,37 +10,51 @@ const app = express();
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
-app.use(cors({ origin: true, credentials: true }));
+const allowedOrigin = process.env.CLIENT_ORIGIN
+  ? process.env.CLIENT_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean)
+  : true;
+app.use(cors({ origin: allowedOrigin, credentials: true }));
 app.use(express.json({ limit: '25mb' }));
 
 // ============================================================================
-// 1. TiDB CLOUD / MYSQL CONNECTION POOL (STRICTLY FROM RENDER .ENV)
+// 1. TiDB CLOUD / MYSQL CONNECTION POOL (Render Environment Variables)
 // ============================================================================
-function getRequiredEnv(name) {
-  const val = process.env[name];
-  if (!val || !String(val).trim()) {
-    throw new Error(`Missing required Render environment variable: ${name}`);
+function pickEnv(...names) {
+  for (const name of names) {
+    const val = process.env[name];
+    if (val !== undefined && String(val).trim() !== '') {
+      return String(val).trim();
+    }
   }
-  return String(val).trim();
+  return null;
 }
 
+function getRequiredEnv(...names) {
+  const val = pickEnv(...names);
+  if (!val) {
+    throw new Error(`Missing required Render environment variable (${names.join(' or ')})`);
+  }
+  return val;
+}
+
+const dbSslFlag = pickEnv('DB_ENABLE_SSL', 'TIDB_ENABLE_SSL', 'MYSQL_SSL') ?? 'true';
 const pool = mysql.createPool({
-  host: getRequiredEnv('TIDB_HOST'),
-  port: Number(process.env.TIDB_PORT || 4000),
-  user: getRequiredEnv('TIDB_USER'),
-  password: getRequiredEnv('TIDB_PASSWORD'),
-  database: getRequiredEnv('TIDB_DATABASE'),
+  host: getRequiredEnv('DB_HOST', 'TIDB_HOST', 'MYSQL_HOST'),
+  port: Number(pickEnv('DB_PORT', 'TIDB_PORT', 'MYSQL_PORT') || 4000),
+  user: getRequiredEnv('DB_USER', 'TIDB_USER', 'MYSQL_USER'),
+  password: getRequiredEnv('DB_PASSWORD', 'TIDB_PASSWORD', 'MYSQL_PASS') || '',
+  database: getRequiredEnv('DB_NAME', 'TIDB_DATABASE', 'MYSQL_DATABASE'),
   waitForConnections: true,
   connectionLimit: 12,
   queueLimit: 0,
   charset: 'utf8mb4',
   ssl:
-    String(process.env.TIDB_ENABLE_SSL || 'true').toLowerCase() !== 'false'
+    String(dbSslFlag).toLowerCase() !== 'false'
       ? { minVersion: 'TLSv1.2', rejectUnauthorized: true }
       : undefined,
 });
 
-const JWT_SECRET = getRequiredEnv('JWT_SECRET');
+const JWT_SECRET = pickEnv('JWT_SECRET', 'SESSION_SECRET') || 'twikky-render-session-secret';
 
 // ============================================================================
 // 2. AUTH & CRYPTO HELPERS (SCRYPT + HMAC-SHA256 stateless token)
@@ -845,7 +859,7 @@ app.patch('/api/groups/:groupId/members/:userId', authMiddleware, async (req, re
         actorId: req.user.id,
         eventType: 'group_approved',
         groupId,
-        message: `Your request to join the group was approved`,
+        message: 'Your request to join the group was approved',
       });
       return res.json({ ok: true, status: 'approved' });
     }
