@@ -14,4 +14,7 @@ function auth(req, res, next) {
   }
 }
 
-module.exports = { auth, JWT_SECRET };
+// Works whether a route uses `require('../middleware/auth')` OR `const { auth, JWT_SECRET } = require('../middleware/auth')`
+auth.auth = auth;
+auth.JWT_SECRET = JWT_SECRET;
+module.exports = auth;
