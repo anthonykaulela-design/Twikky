@@ -30,15 +30,23 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Admin';
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
+const dbHost = process.env.DB_HOST || 'localhost';
+const sslEnv = String(process.env.DB_SSL || '').toLowerCase();
+const useSsl =
+  sslEnv === 'true' ||
+  sslEnv === '1' ||
+  (sslEnv !== 'false' && /tidbcloud\.com$/i.test(dbHost));
+
 const pool = mysql.createPool({
-  host: process.env.DB_HOST || 'localhost',
+  host: dbHost,
   port: Number(process.env.DB_PORT || 4000),
   user: process.env.DB_USER || 'root',
   password: process.env.DB_PASSWORD || '',
   database: process.env.DB_NAME || 'twikky',
   waitForConnections: true,
   connectionLimit: 12,
-  ssl: process.env.DB_SSL === 'true' ? { minVersion: 'TLSv1.2', rejectUnauthorized: true } : undefined,
+  enableKeepAlive: true,
+  ssl: useSsl ? { minVersion: 'TLSv1.2', rejectUnauthorized: true } : undefined,
 });
 
 const app = express();
