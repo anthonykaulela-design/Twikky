@@ -16,6 +16,7 @@
     "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.3",
     "morgan": "^1.12.1",
+    "multer": "^2.5.0",
     "mysql2": "^3.27.0"
   },
   "description": "1. Install dependencies: `npm install` 2. Set environment variables:    - `PORT` (Render sets `10000`)    - `JWT_SECRET`    - `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_SSL=true` (for TiDB Cloud)    - `ADMIN_EMAIL=Admin`    - `ADMIN_PASSWORD=Admin` 3. Start: `npm start`",
