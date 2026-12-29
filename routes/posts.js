@@ -1,95 +1,180 @@
 const express = require('express');
-const { pool } = require('../db');
-const { auth } = require('../middleware/auth');
+const db = require('../db');
+const authMiddleware = require('../middleware/auth');
 
 const router = express.Router();
 
-router.get('/posts/feed', auth, async (req, res) => {
-  const me = req.user.id;
-  const [rows] = await pool.query(
-    `SELECT p.*, u.first_name, u.last_name, u.avatar_url,
-      (SELECT COUNT(*) FROM reactions r WHERE r.post_id = p.id) AS reaction_count,
-      (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count,
-      (SELECT r2.type FROM reactions r2 WHERE r2.post_id = p.id AND r2.user_id = ? LIMIT 1) AS my_reaction
-     FROM posts p
-     JOIN users u ON u.id = p.author_id
-     WHERE p.author_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = ? AND block_type='profile')
-     ORDER BY p.created_at DESC LIMIT 60`,
-    [me, me]
-  );
-  res.json(rows);
+// Feed
+router.get('/feed', authMiddleware, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const [rows] = await db.query(
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url,
+              (SELECT COUNT(*) FROM reactions r WHERE r.post_id = p.id) AS reaction_count,
+              (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count,
+              (SELECT r.type FROM reactions r WHERE r.post_id = p.id AND r.user_id = ? LIMIT 1) AS my_reaction
+       FROM posts p
+       JOIN users u ON u.id = p.author_id
+       WHERE p.privacy = 'public'
+          OR p.author_id = ?
+          OR (
+            p.privacy = 'friends'
+            AND EXISTS (
+              SELECT 1 FROM friend_requests fr
+              WHERE fr.status = 'accepted'
+                AND ((fr.sender_id = ? AND fr.receiver_id = p.author_id)
+                  OR (fr.receiver_id = ? AND fr.sender_id = p.author_id))
+            )
+          )
+       ORDER BY p.created_at DESC
+       LIMIT 100`,
+      [userId, userId, userId, userId]
+    );
+    return res.json(rows);
+  } catch (err) {
+    console.error('Feed error:', err);
+    return res.status(500).json({ error: 'Failed to load feed.' });
+  }
 });
 
-router.post('/posts', auth, async (req, res) => {
-  const { content, mediaUrl, mediaType, privacy } = req.body;
-  const [result] = await pool.query(
-    'INSERT INTO posts (author_id, content, media_url, media_type, privacy) VALUES (?, ?, ?, ?, ?)',
-    [req.user.id, content || '', mediaUrl || null, mediaType || null, privacy || 'public']
-  );
-  res.json({ id: result.insertId });
+// Create post
+router.post('/', authMiddleware, async (req, res) => {
+  try {
+    const content = String(req.body.content || '').trim();
+    const mediaUrl = req.body.mediaUrl ? String(req.body.mediaUrl).trim() : null;
+    const mediaType = req.body.mediaType ? String(req.body.mediaType).trim() : null;
+    const allowedPrivacy = ['public', 'friends', 'only_me'];
+    const privacy = allowedPrivacy.includes(req.body.privacy) ? req.body.privacy : 'friends';
+
+    if (!content && !mediaUrl) {
+      return res.status(400).json({ error: 'Post content or media is required.' });
+    }
+
+    const [result] = await db.query(
+      `INSERT INTO posts (author_id, content, media_url, media_type, privacy)
+       VALUES (?, ?, ?, ?, ?)`,
+      [req.user.id, content || '', mediaUrl, mediaType, privacy]
+    );
+
+    const [rows] = await db.query(
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url
+       FROM posts p JOIN users u ON u.id = p.author_id
+       WHERE p.id = ?`,
+      [result.insertId]
+    );
+    return res.status(201).json(rows[0]);
+  } catch (err) {
+    console.error('Create post error:', err);
+    return res.status(500).json({ error: 'Failed to create post.' });
+  }
 });
 
-router.patch('/posts/:id', auth, async (req, res) => {
-  await pool.query('UPDATE posts SET content=? WHERE id=? AND author_id=?', [req.body.content || '', Number(req.params.id), req.user.id]);
-  res.json({ ok: true });
+// Edit post (author only)
+router.patch('/:id', authMiddleware, async (req, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const content = typeof req.body.content === 'string' ? req.body.content.trim() : null;
+    const allowedPrivacy = ['public', 'friends', 'only_me'];
+    const privacy = allowedPrivacy.includes(req.body.privacy) ? req.body.privacy : null;
+
+    const [existing] = await db.query('SELECT id, author_id FROM posts WHERE id = ?', [postId]);
+    if (existing.length === 0) {
+      return res.status(404).json({ error: 'Post not found.' });
+    }
+    if (Number(existing[0].author_id) !== Number(req.user.id)) {
+      return res.status(403).json({ error: 'You can only edit your own posts.' });
+    }
+
+    const updates = [];
+    const params = [];
+    if (content !== null) {
+      updates.push('content = ?');
+      params.push(content);
+    }
+    if (privacy !== null) {
+      updates.push('privacy = ?');
+      params.push(privacy);
+    }
+    if (updates.length === 0) {
+      return res.status(400).json({ error: 'Nothing to update.' });
+    }
+
+    params.push(postId);
+    await db.query(`UPDATE posts SET ${updates.join(', ')} WHERE id = ?`, params);
+
+    const [rows] = await db.query(
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url,
+              (SELECT COUNT(*) FROM reactions r WHERE r.post_id = p.id) AS reaction_count,
+              (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count,
+              (SELECT r.type FROM reactions r WHERE r.post_id = p.id AND r.user_id = ? LIMIT 1) AS my_reaction
+       FROM posts p JOIN users u ON u.id = p.author_id
+       WHERE p.id = ?`,
+      [req.user.id, postId]
+    );
+    return res.json(rows[0]);
+  } catch (err) {
+    console.error('Edit post error:', err);
+    return res.status(500).json({ error: 'Failed to update post.' });
+  }
 });
 
-router.delete('/posts/:id', auth, async (req, res) => {
-  await pool.query('DELETE FROM posts WHERE id=? AND author_id=?', [Number(req.params.id), req.user.id]);
-  res.json({ ok: true });
+// Delete post (author only)
+router.delete('/:id', authMiddleware, async (req, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const [existing] = await db.query('SELECT id, author_id FROM posts WHERE id = ?', [postId]);
+    if (existing.length === 0) {
+      return res.status(404).json({ error: 'Post not found.' });
+    }
+    if (Number(existing[0].author_id) !== Number(req.user.id)) {
+      return res.status(403).json({ error: 'You can only delete your own posts.' });
+    }
+
+    await db.query('DELETE FROM comments WHERE post_id = ?', [postId]).catch(() => {});
+    await db.query('DELETE FROM reactions WHERE post_id = ?', [postId]).catch(() => {});
+    await db.query('DELETE FROM posts WHERE id = ?', [postId]);
+
+    return res.json({ deleted: true, id: postId });
+  } catch (err) {
+    console.error('Delete post error:', err);
+    return res.status(500).json({ error: 'Failed to delete post.' });
+  }
 });
 
-router.get('/posts/:id/comments', auth, async (req, res) => {
-  const [rows] = await pool.query(
-    `SELECT c.*, u.first_name, u.last_name, u.avatar_url
-     FROM comments c JOIN users u ON u.id = c.user_id
-     WHERE c.post_id = ? ORDER BY c.created_at ASC`,
-    [Number(req.params.id)]
-  );
-  res.json(rows);
+// Get comments
+router.get('/:id/comments', authMiddleware, async (req, res) => {
+  try {
+    const [rows] = await db.query(
+      `SELECT c.*, u.first_name, u.last_name, u.avatar_url
+       FROM comments c
+       JOIN users u ON u.id = c.user_id
+       WHERE c.post_id = ?
+       ORDER BY c.created_at ASC`,
+      [Number(req.params.id)]
+    );
+    return res.json(rows);
+  } catch (err) {
+    console.error('Get comments error:', err);
+    return res.status(500).json({ error: 'Failed to load comments.' });
+  }
 });
 
-router.post('/posts/:id/comments', auth, async (req, res) => {
-  const { content, parentId } = req.body;
-  const [result] = await pool.query(
-    'INSERT INTO comments (post_id, user_id, parent_id, content) VALUES (?, ?, ?, ?)',
-    [Number(req.params.id), req.user.id, parentId || null, content]
-  );
-  res.json({ id: result.insertId });
-});
-
-router.post('/reactions/:postId', auth, async (req, res) => {
-  const { type } = req.body;
-  await pool.query(
-    `INSERT INTO reactions (post_id, user_id, type) VALUES (?, ?, ?)
-     ON DUPLICATE KEY UPDATE type = VALUES(type)`,
-    [Number(req.params.postId), req.user.id, type || 'like']
-  );
-  res.json({ ok: true });
-});
-
-router.delete('/reactions/:postId', auth, async (req, res) => {
-  await pool.query('DELETE FROM reactions WHERE post_id=? AND user_id=?', [Number(req.params.postId), req.user.id]);
-  res.json({ ok: true });
-});
-
-router.get('/stories', auth, async (req, res) => {
-  const [rows] = await pool.query(
-    `SELECT s.*, u.first_name, u.last_name, u.avatar_url
-     FROM stories s JOIN users u ON u.id = s.user_id
-     WHERE s.created_at >= NOW() - INTERVAL 24 HOUR
-     ORDER BY s.created_at DESC`
-  );
-  res.json(rows);
-});
-
-router.post('/stories', auth, async (req, res) => {
-  const { mediaUrl, mediaType, caption } = req.body;
-  const [result] = await pool.query(
-    'INSERT INTO stories (user_id, media_url, media_type, caption) VALUES (?, ?, ?, ?)',
-    [req.user.id, mediaUrl, mediaType || 'image', caption || '']
-  );
-  res.json({ id: result.insertId });
+// Add comment
+router.post('/:id/comments', authMiddleware, async (req, res) => {
+  try {
+    const content = String(req.body.content || '').trim();
+    if (!content) {
+      return res.status(400).json({ error: 'Comment content is required.' });
+    }
+    const [result] = await db.query(
+      `INSERT INTO comments (post_id, user_id, content) VALUES (?, ?, ?)`,
+      [Number(req.params.id), req.user.id, content]
+    );
+    return res.status(201).json({ id: result.insertId, content });
+  } catch (err) {
+    console.error('Add comment error:', err);
+    return res.status(500).json({ error: 'Failed to add comment.' });
+  }
 });
 
 module.exports = router;

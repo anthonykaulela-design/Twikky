@@ -1,129 +1,179 @@
 const express = require('express');
-const { pool } = require('../db');
-const { auth } = require('../middleware/auth');
+const db = require('../db');
+const authMiddleware = require('../middleware/auth');
+const { getBlockState } = require('../utils/blocks');
+const { getPostAuthorColumn, normalizePhone } = require('../utils/schemaHelper');
 
 const router = express.Router();
 
-router.patch('/users/me', auth, async (req, res) => {
-  const allowed = ['first_name', 'last_name', 'phone', 'relationship_status', 'school', 'university', 'bio', 'about', 'stats_visibility'];
-  const updates = [];
-  const params = [];
-  for (const key of allowed) {
-    if (req.body[key] !== undefined) {
-      updates.push(`${key} = ?`);
-      params.push(req.body[key]);
+const ALLOWED_VISIBILITY = new Set(['everyone', 'friends', 'only_me']);
+
+// PATCH /api/users/me — Update name, phone, bio, about, school, university, relationship, stats visibility
+router.patch('/me', authMiddleware, async (req, res) => {
+  try {
+    const userId = Number(req.user.id);
+    const [existingRows] = await db.query(`SELECT * FROM users WHERE id = ?`, [userId]);
+    if (!existingRows.length) {
+      return res.status(404).json({ error: 'User not found.' });
     }
-  }
-  if (!updates.length) return res.json({});
-  params.push(req.user.id);
-  await pool.query(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
-  const [rows] = await pool.query('SELECT * FROM users WHERE id = ?', [req.user.id]);
-  delete rows[0].password_hash;
-  res.json(rows[0]);
-});
+    const cur = existingRows[0];
 
-router.get('/users/:id', auth, async (req, res) => {
-  const targetId = Number(req.params.id);
-  const me = req.user.id;
+    const firstName = req.body.first_name !== undefined
+      ? String(req.body.first_name).trim()
+      : req.body.firstName !== undefined ? String(req.body.firstName).trim() : cur.first_name;
+    const lastName = req.body.last_name !== undefined
+      ? String(req.body.last_name).trim()
+      : req.body.lastName !== undefined ? String(req.body.lastName).trim() : cur.last_name;
 
-  const [users] = await pool.query(
-    `SELECT id, first_name, last_name, email, phone, bio, about, school, university,
-     relationship_status, avatar_url, cover_url, stats_visibility, is_online, last_seen_at
-     FROM users WHERE id = ?`, [targetId]
-  );
-  if (!users[0]) return res.status(404).json({ error: 'User not found' });
-  const user = users[0];
+    if (!firstName || !lastName) {
+      return res.status(400).json({ error: 'First and last name are required.' });
+    }
 
-  const [[fr]] = await pool.query(
-    `SELECT COUNT(*) AS cnt FROM friendships
-     WHERE status='accepted' AND ((requester_id=? AND receiver_id=?) OR (requester_id=? AND receiver_id=?))`,
-    [me, targetId, targetId, me]
-  );
-  const isFriend = fr.cnt > 0;
+    const phone = req.body.phone !== undefined ? normalizePhone(req.body.phone) || null : cur.phone;
+    const bio = req.body.bio !== undefined ? String(req.body.bio).trim() || null : cur.bio;
+    const about = req.body.about !== undefined ? String(req.body.about).trim() || null : cur.about;
+    const school = req.body.school !== undefined ? String(req.body.school).trim() || null : cur.school;
+    const university = req.body.university !== undefined ? String(req.body.university).trim() || null : cur.university;
+    const relationshipStatus = req.body.relationship_status !== undefined
+      ? String(req.body.relationship_status).trim() || null
+      : cur.relationship_status;
 
-  const [[flw]] = await pool.query(
-    'SELECT COUNT(*) AS cnt FROM follows WHERE follower_id=? AND following_id=?', [me, targetId]
-  );
-  const [[frCount]] = await pool.query(
-    `SELECT COUNT(*) AS cnt FROM friendships WHERE status='accepted' AND (requester_id=? OR receiver_id=?)`, [targetId, targetId]
-  );
-  const [[flwCount]] = await pool.query(
-    'SELECT COUNT(*) AS cnt FROM follows WHERE following_id=?', [targetId]
-  );
-  const [[blkMsg]] = await pool.query(
-    `SELECT COUNT(*) AS cnt FROM blocks WHERE blocker_id=? AND blocked_id=? AND block_type='messages'`, [me, targetId]
-  );
+    let statsVisibility = cur.stats_visibility || 'everyone';
+    if (req.body.stats_visibility !== undefined) {
+      if (!ALLOWED_VISIBILITY.has(req.body.stats_visibility)) {
+        return res.status(400).json({ error: 'Invalid stats visibility option.' });
+      }
+      statsVisibility = req.body.stats_visibility;
+    }
 
-  const canSeeStats = targetId === me || user.stats_visibility === 'everyone' || (user.stats_visibility === 'friends' && isFriend);
-
-  const [posts] = await pool.query(
-    `SELECT p.*, u.first_name, u.last_name, u.avatar_url,
-      (SELECT COUNT(*) FROM reactions r WHERE r.post_id = p.id) AS reaction_count,
-      (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count,
-      (SELECT r2.type FROM reactions r2 WHERE r2.post_id = p.id AND r2.user_id = ? LIMIT 1) AS my_reaction
-     FROM posts p JOIN users u ON u.id = p.author_id
-     WHERE p.author_id = ? ORDER BY p.created_at DESC LIMIT 50`,
-    [me, targetId]
-  );
-
-  res.json({
-    user,
-    relationship: { is_friend: isFriend, is_following: flw.cnt > 0 },
-    stats: { can_see_stats: canSeeStats, friends_count: frCount.cnt, followers_count: flwCount.cnt },
-    block_state: { aBlockedBMessages: blkMsg.cnt > 0 },
-    posts
-  });
-});
-
-router.post('/follows/:userId', auth, async (req, res) => {
-  await pool.query('INSERT IGNORE INTO follows (follower_id, following_id) VALUES (?, ?)', [req.user.id, Number(req.params.userId)]);
-  res.json({ ok: true });
-});
-
-router.delete('/follows/:userId', auth, async (req, res) => {
-  await pool.query('DELETE FROM follows WHERE follower_id=? AND following_id=?', [req.user.id, Number(req.params.userId)]);
-  res.json({ ok: true });
-});
-
-router.get('/blocks', auth, async (req, res) => {
-  const [rows] = await pool.query(
-    `SELECT b.blocked_id, b.block_type, u.first_name, u.last_name
-     FROM blocks b JOIN users u ON u.id = b.blocked_id WHERE b.blocker_id = ?`, [req.user.id]
-  );
-  res.json(rows);
-});
-
-router.post('/blocks', auth, async (req, res) => {
-  const { userId, blockType } = req.body;
-  await pool.query(
-    'INSERT IGNORE INTO blocks (blocker_id, blocked_id, block_type) VALUES (?, ?, ?)',
-    [req.user.id, Number(userId), blockType]
-  );
-  if (blockType === 'profile') {
-    await pool.query(
-      'DELETE FROM friendships WHERE (requester_id=? AND receiver_id=?) OR (requester_id=? AND receiver_id=?)',
-      [req.user.id, Number(userId), Number(userId), req.user.id]
+    await db.query(
+      `UPDATE users
+       SET first_name = ?, last_name = ?, phone = ?, bio = ?, about = ?,
+           school = ?, university = ?, relationship_status = ?, stats_visibility = ?
+       WHERE id = ?`,
+      [firstName, lastName, phone, bio, about, school, university, relationshipStatus, statsVisibility, userId]
     );
+
+    const [updated] = await db.query(
+      `SELECT id, first_name, last_name, email, phone, avatar_url, cover_url,
+              bio, about, school, university, relationship_status, stats_visibility,
+              is_online, last_seen_at, contacts_consent, created_at
+       FROM users WHERE id = ?`,
+      [userId]
+    );
+    return res.json(updated[0]);
+  } catch (err) {
+    console.error('Update profile error:', err);
+    return res.status(500).json({ error: 'Failed to update profile.' });
   }
-  res.json({ ok: true });
 });
 
-router.delete('/blocks/:userId', auth, async (req, res) => {
-  const type = req.query.type || 'profile';
-  await pool.query(
-    'DELETE FROM blocks WHERE blocker_id=? AND blocked_id=? AND block_type=?',
-    [req.user.id, Number(req.params.userId), type]
-  );
-  res.json({ ok: true });
-});
+// GET /api/users/:id — Profile, active status, privacy-gated counts, relationship, blocks & posts
+router.get('/:id', authMiddleware, async (req, res) => {
+  try {
+    const viewerId = Number(req.user.id);
+    const targetId = Number(req.params.id);
+    if (!targetId) {
+      return res.status(400).json({ error: 'Invalid user ID.' });
+    }
 
-router.post('/notifications', auth, async (req, res) => {
-  const { recipientId, postId, type, emoji } = req.body;
-  await pool.query(
-    'INSERT INTO notifications (recipient_id, actor_id, post_id, type, emoji) VALUES (?, ?, ?, ?, ?)',
-    [recipientId || null, req.user.id, postId || null, type || 'activity', emoji || '']
-  );
-  res.json({ ok: true });
+    const [users] = await db.query(
+      `SELECT id, first_name, last_name, email, phone, avatar_url, cover_url,
+              bio, about, school, university, relationship_status, stats_visibility,
+              is_online, last_seen_at, created_at
+       FROM users WHERE id = ?`,
+      [targetId]
+    );
+    if (!users.length) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    const blockState = await getBlockState(viewerId, targetId);
+    const isSelf = viewerId === targetId;
+
+    const [friends] = await db.query(
+      `SELECT id, sender_id, status FROM friend_requests
+       WHERE (sender_id = ? AND receiver_id = ?)
+          OR (sender_id = ? AND receiver_id = ?)
+       LIMIT 1`,
+      [viewerId, targetId, targetId, viewerId]
+    );
+    const isFriend = friends.length > 0 && friends[0].status === 'accepted';
+
+    const [followRows] = await db.query(
+      `SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? LIMIT 1`,
+      [viewerId, targetId]
+    );
+
+    // If profile-blocked in either direction, hide profile & non-group posts
+    if (!isSelf && blockState.anyProfileBlock) {
+      return res.status(403).json({
+        error: 'Profile unavailable.',
+        blocked: true,
+        block_state: blockState,
+      });
+    }
+
+    const target = users[0];
+    const visibility = target.stats_visibility || 'everyone';
+    const canSeeStats =
+      isSelf ||
+      visibility === 'everyone' ||
+      (visibility === 'friends' && isFriend);
+
+    const [[friendCountRow]] = await db.query(
+      `SELECT COUNT(*) AS cnt FROM friend_requests
+       WHERE status = 'accepted' AND (sender_id = ? OR receiver_id = ?)`,
+      [targetId, targetId]
+    );
+    const [[followerCountRow]] = await db.query(
+      `SELECT COUNT(*) AS cnt FROM follows WHERE following_id = ?`,
+      [targetId]
+    );
+
+    const authorCol = await getPostAuthorColumn();
+    const [posts] = await db.query(
+      `SELECT p.*, p.${authorCol} AS author_id, u.first_name, u.last_name, u.avatar_url,
+              (SELECT COUNT(*) FROM reactions r WHERE r.post_id = p.id) AS reaction_count,
+              (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count,
+              (SELECT r.type FROM reactions r WHERE r.post_id = p.id AND r.user_id = ? LIMIT 1) AS my_reaction
+       FROM posts p
+       JOIN users u ON u.id = p.${authorCol}
+       WHERE p.${authorCol} = ?
+         AND (
+           ? = 1
+           OR p.privacy = 'public'
+           OR (p.privacy = 'friends' AND ? = 1)
+         )
+       ORDER BY p.created_at DESC
+       LIMIT 50`,
+      [viewerId, targetId, isSelf ? 1 : 0, isFriend ? 1 : 0]
+    );
+
+    return res.json({
+      user: {
+        ...target,
+        phone: isSelf ? target.phone : null,
+      },
+      stats: {
+        visibility,
+        can_see_stats: canSeeStats,
+        friends_count: canSeeStats ? Number(friendCountRow.cnt) : null,
+        followers_count: canSeeStats ? Number(followerCountRow.cnt) : null,
+      },
+      relationship: {
+        is_self: isSelf,
+        is_friend: isFriend,
+        friend_request: friends[0] || null,
+        is_following: followRows.length > 0,
+      },
+      block_state: blockState,
+      posts,
+    });
+  } catch (err) {
+    console.error('Get user profile error:', err);
+    return res.status(500).json({ error: 'Failed to load user profile.' });
+  }
 });
 
 module.exports = router;
