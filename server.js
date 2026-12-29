@@ -2,9 +2,10 @@
  * server.js
  * Full standalone Express server for:
  *  - CORS + OPTIONS preflight support for Cloudflare Workers -> Render calls
+ *  - Auth routes (/api/auth/register, /api/auth/login, /api/auth/logout, /api/auth/me)
  *  - Accurate online/offline presence (UTC + TTL + optional TiDB Cloud/MySQL)
+ *  - Messages endpoints (/api/messages/:roomId)
  *  - Range-request (206) voice-note streaming & Base64 upload
- *  - Messages endpoints (/api/messages/:roomId) + cache-safe error handling
  */
 
 "use strict";
@@ -30,6 +31,7 @@ const VOICE_NOTES_DIR = path.resolve(
 );
 const PUBLIC_DIR = path.resolve(process.env.PUBLIC_DIR || path.join(__dirname, "public"));
 const MAX_AUDIO_BYTES = Number(process.env.MAX_AUDIO_BYTES || 15 * 1024 * 1024);
+const AUTH_SECRET = process.env.AUTH_SECRET || crypto.randomBytes(32).toString("hex");
 
 fs.mkdirSync(VOICE_NOTES_DIR, { recursive: true });
 fs.mkdirSync(PUBLIC_DIR, { recursive: true });
@@ -44,7 +46,7 @@ const app = express();
 app.disable("x-powered-by");
 
 // ---------------------------------------------------------------------------
-// CORS & Preflight (MUST come before body parsers, auth, and routes)
+// 1. CORS & Preflight (MUST come before body parsers, auth, and routes)
 // ---------------------------------------------------------------------------
 app.use((req, res, next) => {
   const origin = req.headers.origin;
@@ -72,7 +74,7 @@ app.use((req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Middleware
+// 2. Middleware
 // ---------------------------------------------------------------------------
 app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: false }));
@@ -87,18 +89,144 @@ app.use((req, res, next) => {
   next();
 });
 
+// ---------------------------------------------------------------------------
+// 3. Auth Helpers (PBKDF2 password hashing + signed bearer tokens)
+// ---------------------------------------------------------------------------
+const usersByEmail = new Map(); // email -> { id, email, name, passwordHash, salt }
+const usersById = new Map(); // id -> user
+const sessionsByToken = new Map(); // token -> { userId, expiresAtMs }
+
+function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password, storedHash) {
+  const parts = String(storedHash || "").split(":");
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  const actualBuf = crypto.scryptSync(password, salt, 64);
+  const expectedBuf = Buffer.from(expectedHex, "hex");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function signToken(userId) {
+  const raw = crypto.randomBytes(24).toString("hex");
+  const sig = crypto
+    .createHmac("sha256", AUTH_SECRET)
+    .update(`${userId}:${raw}`)
+    .digest("hex");
+  const token = `${userId}.${raw}.${sig}`;
+  sessionsByToken.set(token, {
+    userId,
+    expiresAtMs: Date.now() + 7 * 24 * 60 * 60 * 1000,
+  });
+  return token;
+}
+
+function parseBearerToken(req) {
+  const auth = req.header("authorization") || "";
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  return match ? match[1].trim() : null;
+}
+
 function attachUser(req, _res, next) {
+  const token = parseBearerToken(req);
+  if (token) {
+    const session = sessionsByToken.get(token);
+    if (session && session.expiresAtMs > Date.now()) {
+      const user = usersById.get(session.userId);
+      if (user) {
+        req.user = { id: user.id, email: user.email, name: user.name };
+        return next();
+      }
+    }
+  }
+
   const headerUserId = req.header("x-user-id");
   const bodyUserId = req.body && req.body.userId;
   const queryUserId = req.query && req.query.userId;
-  const rawId = req.sessionUserId || headerUserId || bodyUserId || queryUserId;
+  const rawId = headerUserId || bodyUserId || queryUserId;
   req.user = rawId ? { id: String(rawId).trim() } : null;
-  next();
+  return next();
 }
 app.use(attachUser);
 
 // ---------------------------------------------------------------------------
-// Presence Store (TiDB Cloud / MySQL with automatic in-memory fallback)
+// 4. Auth Routes
+// ---------------------------------------------------------------------------
+app.post("/api/auth/register", (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+  const name = String(req.body?.name || email.split("@")[0] || "User").trim();
+
+  if (!email || password.length < 6) {
+    return res.status(400).json({
+      ok: false,
+      error: "Valid email and password (min 6 chars) are required",
+    });
+  }
+
+  if (usersByEmail.has(email)) {
+    return res.status(409).json({ ok: false, error: "Account already exists" });
+  }
+
+  const id = String(req.body?.userId || crypto.randomBytes(6).toString("hex"));
+  const user = {
+    id,
+    email,
+    name,
+    passwordHash: hashPassword(password),
+  };
+
+  usersByEmail.set(email, user);
+  usersById.set(id, user);
+
+  const token = signToken(id);
+  return res.status(201).json({
+    ok: true,
+    token,
+    user: { id: user.id, email: user.email, name: user.name },
+  });
+});
+
+app.post("/api/auth/login", (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+
+  if (!email || !password) {
+    return res.status(400).json({ ok: false, error: "Email and password are required" });
+  }
+
+  const user = usersByEmail.get(email);
+  if (!user || !verifyPassword(password, user.passwordHash)) {
+    return res.status(401).json({ ok: false, error: "Invalid email or password" });
+  }
+
+  const token = signToken(user.id);
+  return res.json({
+    ok: true,
+    token,
+    user: { id: user.id, email: user.email, name: user.name },
+  });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  const token = parseBearerToken(req);
+  if (token) sessionsByToken.delete(token);
+  return res.json({ ok: true });
+});
+
+app.get("/api/auth/me", (req, res) => {
+  if (!req.user) {
+    return res.status(401).json({ ok: false, error: "Not authenticated" });
+  }
+  return res.json({ ok: true, user: req.user });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Presence Store (TiDB Cloud / MySQL with automatic in-memory fallback)
 // ---------------------------------------------------------------------------
 const memoryPresence = new Map(); // userId -> { userId, lastSeenEpochMs, explicitOffline }
 const messagesByRoom = new Map(); // roomId -> Array<Message>
@@ -198,7 +326,7 @@ async function listPresenceRecords(requestedIds = null) {
 }
 
 // ---------------------------------------------------------------------------
-// Presence Routes
+// 6. Presence Routes
 // ---------------------------------------------------------------------------
 app.post("/api/presence/heartbeat", async (req, res, next) => {
   try {
@@ -268,7 +396,7 @@ app.get("/api/presence", async (req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Messages Routes (supports /api/messages/90001)
+// 7. Messages Routes
 // ---------------------------------------------------------------------------
 app.get("/api/messages/:roomId", (req, res) => {
   const roomId = String(req.params.roomId || "").trim();
@@ -304,7 +432,7 @@ app.post("/api/messages/:roomId", (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Voice Note Upload (Base64 / Data URL) & Byte-Range Streaming
+// 8. Voice Note Upload (Base64 / Data URL) & Byte-Range Streaming
 // ---------------------------------------------------------------------------
 const MIME_TO_EXT = {
   "audio/webm": ".webm",
@@ -404,7 +532,7 @@ app.get("/voice-notes/:filename", (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Static Frontend & Error Handlers
+// 9. Static Frontend & Error Handlers
 // ---------------------------------------------------------------------------
 app.use(
   express.static(PUBLIC_DIR, {
@@ -435,7 +563,7 @@ process.on("uncaughtException", (err) => {
 });
 
 // ---------------------------------------------------------------------------
-// Start
+// 10. Start
 // ---------------------------------------------------------------------------
 (async () => {
   try {
