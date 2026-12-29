@@ -1,13 +1,19 @@
-# Twikky Full-Stack Bundle (Server + Frontend Index + MySQL Schema)
+# Twikky Full Server Code
 
-## Contents
-- `server.js` — Express + WebSocket server (typing chime, WebRTC call signaling, group chats, Range media streaming, all `/api/*` routes)
-- `frontend/index.html` — Facebook-style frontend with Pages switcher, E2EE helpers, Group Chats, and Site Admin dashboard
-- `routes/` — Modular API routes (`auth`, `users`, `friends`, `follows`, `blocks`, `posts`, `reactions`, `stories`, `groups`, `groupChats`, `pages`, `reports`, `messages`, `presence`, `recommendations`, `search`, `upload`, `admin`)
-- `sql/schema.sql` — MySQL / TiDB Cloud schema
+## Quick Start (Render / Local)
+1. Install dependencies: `npm install`
+2. Set environment variables:
+   - `PORT` (Render sets `10000`)
+   - `JWT_SECRET`
+   - `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_SSL=true` (for TiDB Cloud)
+   - `ADMIN_EMAIL=Admin`
+   - `ADMIN_PASSWORD=Admin`
+3. Start: `npm start`
 
-## Quick Start
-1. Import `sql/schema.sql` into your MySQL / TiDB Cloud database.
-2. Configure `.env` with `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, and `JWT_SECRET`.
-3. Run `npm install` (or use existing `node_modules`), then `npm start`.
-4. Site Admin login: email `Admin`, password `Admin`.
+## Key Fixes & Endpoints Included
+- **Fixes 500 errors:** `GET /api/recommendations/pymk` and `POST /api/groups` (transactional group + admin membership creation).
+- **Site Admin:** Auto-seeded `Admin` / `Admin` account with `/api/admin/overview`, `/api/admin/users`, `/api/admin/posts/:postId`, `/api/admin/reports`, `/api/admin/config`.
+- **Pages:** `/api/pages`, `/api/pages/:pageId/follow`, plus `X-Act-As-Page-Id` header support to post as a page.
+- **Groups:** Invites (`invited` -> `accept-invite` -> `pending_approval`), `admin`/`moderator`/`member` roles, post sharing, member/post removal, and reporting.
+- **Messaging & Calls:** Group chats (`/api/chats/groups`), E2E ciphertext/IV fields, conversation search (`/api/chats/threads/:threadId/search`), voice/video call signaling (`/api/calls`), and non-blocking media uploads (`/api/upload`).
+- **Stories:** 24-hour TTL (`expires_at`) and owner-only `/api/stories/:storyId/viewers`.

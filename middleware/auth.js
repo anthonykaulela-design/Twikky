@@ -1,20 +1,22 @@
 const jwt = require('jsonwebtoken');
+const JWT_SECRET = process.env.JWT_SECRET || 'twikky_dev_secret_change_me';
 
-const ADMIN_TOKEN_SUB = 'site-admin';
+function auth(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'Unauthorized' });
 
-module.exports = function requireAuth(req, res, next) {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Authentication required. Please log in to Twikky.' });
-  }
-  const token = header.split(' ')[1];
   try {
-    const secret = process.env.JWT_SECRET || 'twikky_dev_secret_change_me';
-    const decoded = jwt.verify(token, secret);
-    req.user = decoded;
-    req.isSiteAdmin = decoded.role === 'admin' || decoded.sub === ADMIN_TOKEN_SUB;
+    req.user = jwt.verify(token, JWT_SECRET);
     next();
   } catch {
-    return res.status(401).json({ error: 'Invalid or expired session token.' });
+    res.status(401).json({ error: 'Invalid token' });
   }
-};
+}
+
+// Works whether a route uses `require('../middleware/auth')` OR `const { auth, JWT_SECRET } = require('../middleware/auth')`
+auth.auth = auth;
+auth.JWT_SECRET = JWT_SECRET;
+module.exports = auth;
+
+module.exports = { pool, initDB };
