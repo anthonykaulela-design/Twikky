@@ -12,6 +12,7 @@ fs.mkdirSync(uploadsDir, { recursive: true });
 
 const MIME_TO_EXT = {
   'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
   'image/png': '.png',
   'image/webp': '.webp',
   'image/gif': '.gif',
@@ -24,6 +25,7 @@ const MIME_TO_EXT = {
   'audio/mp4': '.m4a',
   'audio/mpeg': '.mp3',
   'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
 };
 
 function normalizeMime(mimetype = '') {
@@ -40,32 +42,45 @@ const storage = multer.diskStorage({
   },
 });
 
-const upload = multer({
+const multerUpload = multer({
   storage,
   limits: {
-    fileSize: 100 * 1024 * 1024, // 100 MB for recorded video/voice notes & media
+    fileSize: 150 * 1024 * 1024,
   },
   fileFilter: (_req, file, cb) => {
     const cleanMime = normalizeMime(file.mimetype);
-    if (MIME_TO_EXT[cleanMime]) {
+    if (MIME_TO_EXT[cleanMime] || cleanMime.startsWith('video/') || cleanMime.startsWith('audio/') || cleanMime.startsWith('image/')) {
       return cb(null, true);
     }
-    return cb(new Error('Unsupported media file type.'));
+    const err = new Error('Unsupported media file type.');
+    err.statusCode = 400;
+    return cb(err);
   },
 });
 
-// POST /api/upload — Upload raw image, video, voice note, or video note
-router.post('/', authMiddleware, upload.single('file'), (req, res) => {
+function runSingleUpload(req, res, next) {
+  multerUpload.single('file')(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ error: 'Recorded file is too large (max 150 MB).' });
+    }
+    return res.status(err.statusCode || 400).json({ error: err.message || 'Upload rejected.' });
+  });
+}
+
+// POST /api/upload
+router.post('/', authMiddleware, runSingleUpload, (req, res) => {
   try {
     if (!req.file) {
-      return res.status(400).json({ error: 'No file uploaded.' });
+      return res.status(400).json({ error: 'No media file received.' });
     }
 
     const cleanMime = normalizeMime(req.file.mimetype);
+    const ext = path.extname(req.file.filename).toLowerCase();
     let mediaType = 'image';
-    if (cleanMime.startsWith('video/')) {
+    if (cleanMime.startsWith('video/') || ['.mp4', '.webm', '.ogv', '.mov'].includes(ext)) {
       mediaType = 'video';
-    } else if (cleanMime.startsWith('audio/')) {
+    } else if (cleanMime.startsWith('audio/') || ['.m4a', '.mp3', '.ogg', '.wav'].includes(ext)) {
       mediaType = 'voice';
     }
 
@@ -83,8 +98,8 @@ router.post('/', authMiddleware, upload.single('file'), (req, res) => {
       size: req.file.size,
     });
   } catch (err) {
-    console.error('Upload error:', err);
-    return res.status(500).json({ error: 'Failed to upload file.' });
+    console.error('Upload handler error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to save uploaded media.' });
   }
 });
 

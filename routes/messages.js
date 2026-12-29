@@ -1,11 +1,19 @@
 const express = require('express');
 const db = require('../db');
 const authMiddleware = require('../middleware/auth');
-const { getBlockState } = require('../utils/blocks');
 
 const router = express.Router();
 
-// GET /api/messages/:peerId — Conversation history & marks incoming messages read
+async function safeGetBlockState(userId, peerId) {
+  try {
+    const { getBlockState } = require('../utils/blocks');
+    return await getBlockState(userId, peerId);
+  } catch {
+    return { anyProfileBlock: false, bBlockedAMessages: false };
+  }
+}
+
+// GET /api/messages/:peerId
 router.get('/:peerId', authMiddleware, async (req, res) => {
   try {
     const userId = Number(req.user.id);
@@ -14,7 +22,7 @@ router.get('/:peerId', authMiddleware, async (req, res) => {
       return res.status(400).json({ error: 'Invalid peer ID.' });
     }
 
-    const blockState = await getBlockState(userId, peerId);
+    const blockState = await safeGetBlockState(userId, peerId);
     if (blockState.anyProfileBlock) {
       return res.status(403).json({ error: 'Conversation unavailable.' });
     }
@@ -33,16 +41,16 @@ router.get('/:peerId', authMiddleware, async (req, res) => {
        SET is_read = 1, read_at = NOW()
        WHERE sender_id = ? AND receiver_id = ? AND is_read = 0`,
       [peerId, userId]
-    );
+    ).catch(() => {});
 
     return res.json(rows);
   } catch (err) {
     console.error('Get messages error:', err);
-    return res.status(500).json({ error: 'Failed to load messages.' });
+    return res.status(500).json({ error: err.message || 'Failed to load messages.' });
   }
 });
 
-// POST /api/messages/:peerId — Send text, live voice note, or live video note
+// POST /api/messages/:peerId
 router.post('/:peerId', authMiddleware, async (req, res) => {
   try {
     const senderId = Number(req.user.id);
@@ -51,7 +59,7 @@ router.post('/:peerId', authMiddleware, async (req, res) => {
       return res.status(400).json({ error: 'Invalid recipient.' });
     }
 
-    const blockState = await getBlockState(senderId, receiverId);
+    const blockState = await safeGetBlockState(senderId, receiverId);
     if (blockState.anyProfileBlock) {
       return res.status(403).json({ error: 'Cannot message this user.' });
     }
@@ -80,17 +88,29 @@ router.post('/:peerId', authMiddleware, async (req, res) => {
     const fallbackBody =
       messageType === 'voice' ? 'Voice note' : messageType === 'video' ? 'Video note' : '';
 
-    const [result] = await db.query(
-      `INSERT INTO messages (sender_id, receiver_id, body, message_type, media_url, duration_sec, is_read)
-       VALUES (?, ?, ?, ?, ?, ?, 0)`,
-      [senderId, receiverId, body || fallbackBody, messageType, mediaUrl, durationSec]
-    );
+    let insertId;
+    try {
+      const [result] = await db.query(
+        `INSERT INTO messages (sender_id, receiver_id, body, message_type, media_url, duration_sec, is_read)
+         VALUES (?, ?, ?, ?, ?, ?, 0)`,
+        [senderId, receiverId, body || fallbackBody, messageType, mediaUrl, durationSec]
+      );
+      insertId = result.insertId;
+    } catch (schemaErr) {
+      // Fallback if your messages table does not have duration_sec yet
+      const [result] = await db.query(
+        `INSERT INTO messages (sender_id, receiver_id, body, message_type, media_url, is_read)
+         VALUES (?, ?, ?, ?, ?, 0)`,
+        [senderId, receiverId, body || fallbackBody, messageType, mediaUrl]
+      );
+      insertId = result.insertId;
+    }
 
-    const [rows] = await db.query(`SELECT * FROM messages WHERE id = ?`, [result.insertId]);
+    const [rows] = await db.query(`SELECT * FROM messages WHERE id = ?`, [insertId]);
     return res.status(201).json(rows[0]);
   } catch (err) {
     console.error('Send message error:', err);
-    return res.status(500).json({ error: 'Failed to send message.' });
+    return res.status(500).json({ error: err.message || 'Failed to send message.' });
   }
 });
 

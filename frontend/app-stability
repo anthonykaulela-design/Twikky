@@ -1,0 +1,315 @@
+/**
+ * app-stability.js
+ * Fixes:
+ *  1. Unexpected reloads / accidental navigation while audio is playing
+ *  2. Voice notes cutting off before completion (Blob URL lifecycle + DOM reuse)
+ *  3. False "Offline" status (heartbeat + visibility/online sync + UTC TTL)
+ *  4. Persistent error banners (scoped retry & clear-on-success)
+ */
+
+(() => {
+  const CONFIG = {
+    heartbeatMs: 20_000,
+    presencePollMs: 15_000,
+    offlineGraceMs: 60_000,
+    heartbeatUrl: "/api/presence/heartbeat",
+    presenceUrl: "/api/presence",
+  };
+
+  // ---------------------------------------------------------------------------
+  // 1. Error Banner Controller (clears automatically on recovery)
+  // ---------------------------------------------------------------------------
+  const ErrorBanner = (() => {
+    let el = null;
+
+    function ensureEl() {
+      if (el) return el;
+      el = document.getElementById("app-error-banner");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "app-error-banner";
+        el.setAttribute("role", "alert");
+        el.style.cssText =
+          "display:none;position:fixed;bottom:16px;right:16px;z-index:9999;" +
+          "max-width:420px;padding:12px 16px;border-radius:8px;" +
+          "background:#7f1d1d;color:#fff;font:14px/1.4 system-ui,sans-serif;" +
+          "box-shadow:0 8px 24px rgba(0,0,0,.35);";
+        document.body.appendChild(el);
+      }
+      return el;
+    }
+
+    function show(message, source = "global") {
+      const node = ensureEl();
+      node.dataset.source = source;
+      node.textContent = message;
+      node.style.display = "block";
+    }
+
+    function clear(source = null) {
+      const node = ensureEl();
+      if (!source || node.dataset.source === source) {
+        node.textContent = "";
+        node.style.display = "none";
+        delete node.dataset.source;
+      }
+    }
+
+    return { show, clear };
+  })();
+
+  // ---------------------------------------------------------------------------
+  // 2. Stop Accidental Reloads / Form Submits During Playback
+  // ---------------------------------------------------------------------------
+  let activeAudioElement = null;
+
+  document.addEventListener(
+    "submit",
+    (e) => {
+      const form = e.target;
+      if (form && form.dataset && form.dataset.noReload === "true") {
+        e.preventDefault();
+      }
+    },
+    true
+  );
+
+  // Guard against service-worker controllerchange reload loops
+  if ("serviceWorker" in navigator) {
+    let swReloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (swReloaded) return;
+      swReloaded = true;
+      // Only reload if no audio is actively playing; otherwise defer
+      if (!activeAudioElement || activeAudioElement.paused) {
+        window.location.reload();
+      } else {
+        activeAudioElement.addEventListener(
+          "ended",
+          () => window.location.reload(),
+          { once: true }
+        );
+      }
+    });
+  }
+
+  window.addEventListener("beforeunload", (e) => {
+    if (activeAudioElement && !activeAudioElement.paused && !activeAudioElement.ended) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 3. Voice Note Player (Blob/Base64 Cache + Completion Guard)
+  // ---------------------------------------------------------------------------
+  const VoiceNoteManager = (() => {
+    const urlCache = new Map(); // voiceNoteId -> objectUrl
+    const players = new Map(); // voiceNoteId -> HTMLAudioElement
+
+    function base64ToBlob(base64, mimeType = "audio/webm") {
+      const clean = base64.includes(",") ? base64.split(",")[1] : base64;
+      const binary = atob(clean);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+      return new Blob([bytes], { type: mimeType });
+    }
+
+    function resolveSource({ id, url, base64, mimeType = "audio/webm" }) {
+      if (urlCache.has(id)) return urlCache.get(id);
+      if (base64) {
+        const blob = base64ToBlob(base64, mimeType);
+        const objectUrl = URL.createObjectURL(blob);
+        urlCache.set(id, objectUrl);
+        return objectUrl;
+      }
+      return url;
+    }
+
+    function getOrCreateAudio(note) {
+      if (players.has(note.id)) return players.get(note.id);
+
+      const audio = new Audio();
+      audio.preload = "auto";
+      audio.src = resolveSource(note);
+
+      audio.addEventListener("play", () => {
+        // Pause other voice notes so only one plays, without destroying their elements
+        for (const [otherId, otherAudio] of players.entries()) {
+          if (otherId !== note.id && !otherAudio.paused) {
+            otherAudio.pause();
+          }
+        }
+        activeAudioElement = audio;
+        ErrorBanner.clear("audio");
+      });
+
+      audio.addEventListener("ended", () => {
+        if (activeAudioElement === audio) activeAudioElement = null;
+        note.onEnded?.(note.id);
+      });
+
+      audio.addEventListener("stalled", () => {
+        // Do NOT reload; let the browser recover or surface a non-destructive notice
+        ErrorBanner.show("Voice note buffering is slow; retrying...", "audio");
+      });
+
+      audio.addEventListener("error", () => {
+        const code = audio.error ? audio.error.code : 0;
+        ErrorBanner.show(`Voice note playback error (code ${code}).`, "audio");
+        note.onError?.(note.id, code);
+      });
+
+      players.set(note.id, audio);
+      return audio;
+    }
+
+    async function togglePlay(note) {
+      const audio = getOrCreateAudio(note);
+      try {
+        if (audio.paused) {
+          await audio.play();
+        } else {
+          audio.pause();
+        }
+      } catch (err) {
+        ErrorBanner.show(`Unable to play voice note: ${err.message}`, "audio");
+      }
+    }
+
+    // Call only when a message is permanently deleted/unmounted (never on list re-render)
+    function dispose(id) {
+      const audio = players.get(id);
+      if (audio) {
+        audio.pause();
+        audio.src = "";
+        players.delete(id);
+      }
+      const objectUrl = urlCache.get(id);
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        urlCache.delete(id);
+      }
+    }
+
+    return { togglePlay, dispose };
+  })();
+
+  // ---------------------------------------------------------------------------
+  // 4. Accurate Presence Tracker (UTC Heartbeat + Visibility/Online Sync)
+  // ---------------------------------------------------------------------------
+  const PresenceManager = (() => {
+    let heartbeatTimer = null;
+    let pollTimer = null;
+    let listeners = [];
+
+    const normalizeId = (id) => String(id ?? "").trim();
+
+    function computeIsOnline(userRecord, nowMs = Date.now()) {
+      if (!userRecord) return false;
+      if (userRecord.explicitOffline === true) return false;
+      const lastSeenMs =
+        typeof userRecord.lastSeenEpochMs === "number"
+          ? userRecord.lastSeenEpochMs
+          : Date.parse(userRecord.lastSeenUtc || "");
+      if (!Number.isFinite(lastSeenMs)) return Boolean(userRecord.online);
+      return nowMs - lastSeenMs <= CONFIG.offlineGraceMs;
+    }
+
+    async function sendHeartbeat() {
+      if (document.visibilityState === "hidden") return;
+      try {
+        const res = await fetch(CONFIG.heartbeatUrl, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+          body: JSON.stringify({ clientTimeUtc: new Date().toISOString() }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        ErrorBanner.clear("presence");
+      } catch (err) {
+        ErrorBanner.show(`Presence sync failed: ${err.message}`, "presence");
+      }
+    }
+
+    async function fetchPresence() {
+      try {
+        const res = await fetch(`${CONFIG.presenceUrl}?t=${Date.now()}`, {
+          credentials: "include",
+          headers: { "Cache-Control": "no-store" },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const users = Array.isArray(data.users) ? data.users : [];
+        const nowMs = Date.now();
+
+        const statusMap = new Map();
+        for (const u of users) {
+          const id = normalizeId(u.userId ?? u.id);
+          if (!id) continue;
+          statusMap.set(id, {
+            online: computeIsOnline(u, nowMs),
+            lastSeenUtc: u.lastSeenUtc || null,
+          });
+        }
+
+        ErrorBanner.clear("presence");
+        for (const fn of listeners) fn(statusMap);
+      } catch (err) {
+        // Keep last known good state rather than flipping everyone to "Offline"
+        ErrorBanner.show(`Could not refresh online status: ${err.message}`, "presence");
+      }
+    }
+
+    function renderBadges(statusMap) {
+      document.querySelectorAll("[data-presence-user-id]").forEach((badge) => {
+        const id = normalizeId(badge.getAttribute("data-presence-user-id"));
+        const entry = statusMap.get(id);
+        const isOnline = entry ? entry.online : false;
+        badge.textContent = isOnline ? "Online" : "Offline";
+        badge.dataset.online = String(isOnline);
+        badge.classList.toggle("is-online", isOnline);
+        badge.classList.toggle("is-offline", !isOnline);
+      });
+    }
+
+    function start() {
+      listeners = [renderBadges];
+      sendHeartbeat();
+      fetchPresence();
+
+      heartbeatTimer = setInterval(sendHeartbeat, CONFIG.heartbeatMs);
+      pollTimer = setInterval(fetchPresence, CONFIG.presencePollMs);
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          sendHeartbeat();
+          fetchPresence();
+        }
+      });
+
+      window.addEventListener("online", () => {
+        sendHeartbeat();
+        fetchPresence();
+      });
+    }
+
+    function stop() {
+      clearInterval(heartbeatTimer);
+      clearInterval(pollTimer);
+    }
+
+    return { start, stop, onUpdate: (fn) => listeners.push(fn) };
+  })();
+
+  window.AppStability = {
+    VoiceNoteManager,
+    PresenceManager,
+    ErrorBanner,
+  };
+
+  document.addEventListener("DOMContentLoaded", () => {
+    PresenceManager.start();
+  });
+})();
