@@ -1,64 +1,93 @@
 const express = require('express');
-const pool = require('../config/db');
-const requireAuth = require('../middleware/auth');
-const { sendPushNotification } = require('../config/firebase');
+const db = require('../db');
+const authMiddleware = require('../middleware/auth');
+const { getBlockState } = require('../utils/blocks');
 
 const router = express.Router();
-router.use(requireAuth);
 
-// GET /api/messages/:peerId
-router.get('/:peerId', async (req, res) => {
+// GET /api/messages/:peerId — Conversation history & marks incoming messages read
+router.get('/:peerId', authMiddleware, async (req, res) => {
   try {
-    const peerId = req.params.peerId;
-    const [messages] = await pool.execute(
-      `SELECT id, sender_id, receiver_id, body, is_read, created_at
-       FROM messages
+    const userId = Number(req.user.id);
+    const peerId = Number(req.params.peerId);
+    if (!peerId) return res.status(400).json({ error: 'Invalid peer ID.' });
+
+    const blockState = await getBlockState(userId, peerId);
+    if (!userId || blockState.anyProfileBlock) {
+      return res.status(403).json({ error: 'Conversation unavailable.' });
+    }
+
+    const [rows] = await db.query(
+      `SELECT * FROM messages
        WHERE (sender_id = ? AND receiver_id = ?)
           OR (sender_id = ? AND receiver_id = ?)
-       ORDER BY created_at ASC`,
-      [req.user.id, peerId, peerId, req.user.id]
+       ORDER BY created_at ASC, id ASC
+       LIMIT 200`,
+      [userId, peerId, peerId, userId]
     );
-    res.json(messages);
+
+    await db.query(
+      `UPDATE messages SET is_read = 1, read_at = NOW()
+       WHERE sender_id = ? AND receiver_id = ? AND is_read = 0`,
+      [peerId, userId]
+    );
+
+    return res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Get messages error:', err);
+    return res.status(500).json({ error: 'Failed to load messages.' });
   }
 });
 
-// POST /api/messages/:receiverId
-router.post('/:receiverId', async (req, res) => {
+// POST /api/messages/:peerId — Send text, voice note, or video note
+router.post('/:peerId', authMiddleware, async (req, res) => {
   try {
-    const receiverId = Number(req.params.receiverId);
-    const { body } = req.body;
-    if (!body || !body.trim()) {
-      return res.status(400).json({ error: 'Message body cannot be empty.' });
+    const senderId = Number(req.user.id);
+    const receiverId = Number(req.params.peerId);
+    if (!receiverId || receiverId === senderId) {
+      return res.status(400).json({ error: 'Invalid recipient.' });
     }
 
-    const [result] = await pool.execute(
-      'INSERT INTO messages (sender_id, receiver_id, body) VALUES (?, ?, ?)',
-      [req.user.id, receiverId, body.trim()]
+    const blockState = await getBlockState(senderId, receiverId);
+    if (blockState.anyProfileBlock) {
+      return res.status(403).json({ error: 'Cannot message this user.' });
+    }
+    if (blockState.bBlockedAMessages) {
+      return res.status(403).json({ error: 'You are blocked from sending messages to this user.' });
+    }
+
+    const messageType = ['text', 'voice', 'video'].includes(req.body.messageType)
+      ? req.body.messageType
+      : 'text';
+    const body = String(req.body.body || '').trim();
+    const mediaUrl = req.body.mediaUrl ? String(req.body.mediaUrl).trim() : null;
+    const durationSec = req.body.durationSec ? Number(req.body.durationSec) : null;
+
+    if (messageType === 'text' && !body) {
+      return res.status(400).json({ error: 'Message body is required.' });
+    }
+    if ((messageType === 'voice' || messageType === 'video') && !mediaUrl) {
+      return res.status(400).json({ error: 'mediaUrl is required for voice or video notes.' });
+    }
+
+    const [result] = await db.query(
+      `INSERT INTO messages (sender_id, receiver_id, body, message_type, media_url, duration_sec, is_read)
+       VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      [
+        senderId,
+        receiverId,
+        body || (messageType === 'voice' ? 'Voice note' : messageType === 'video' ? 'Video note' : ''),
+        messageType,
+        mediaUrl,
+        durationSec,
+      ]
     );
 
-    await pool.execute(
-      'INSERT INTO notifications (user_id, actor_id, type, reference_id) VALUES (?, ?, "message", ?)',
-      [receiverId, req.user.id, result.insertId]
-    );
-
-    const [tokenRows] = await pool.execute('SELECT fcm_token FROM user_tokens WHERE user_id = ?', [receiverId]);
-    await sendPushNotification(
-      tokenRows.map((r) => r.fcm_token),
-      `${req.user.firstName} ${req.user.lastName}`,
-      body.trim(),
-      { type: 'message', senderId: req.user.id, messageId: result.insertId }
-    );
-
-    res.status(201).json({
-      id: result.insertId,
-      sender_id: req.user.id,
-      receiver_id: receiverId,
-      body: body.trim()
-    });
+    const [rows] = await db.query(`SELECT * FROM messages WHERE id = ?`, [result.insertId]);
+    return res.status(201).json(rows[0]);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Send message error:', err);
+    return res.status(500).json({ error: 'Failed to send message.' });
   }
 });
 

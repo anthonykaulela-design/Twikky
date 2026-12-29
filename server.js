@@ -12,6 +12,9 @@ const reactionRoutes = require('./routes/reactions');
 const friendRoutes = require('./routes/friends');
 const followRoutes = require('./routes/follows');
 const userRoutes = require('./routes/users');
+const blockRoutes = require('./routes/blocks');
+const presenceRoutes = require('./routes/presence');
+const recommendationRoutes = require('./routes/recommendations');
 const messageRoutes = require('./routes/messages');
 const uploadRoutes = require('./routes/upload');
 const storyRoutes = require('./routes/stories');
@@ -48,7 +51,7 @@ const corsOptions = {
   allowedHeaders: ['Content-Type', 'Authorization'],
 };
 
-// Allow cross-origin loading of uploaded images/videos from Cloudflare Workers frontend
+// Allow cross-origin loading of uploaded images/videos/voice/video notes from Cloudflare Workers frontend
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
@@ -56,10 +59,10 @@ app.use(
 );
 app.use(cors(corsOptions));
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '25mb' }));
 app.use(morgan('combined'));
 
-// Serve uploaded raw images & videos
+// Serve uploaded raw images, videos, voice notes & video notes
 app.use('/uploads', express.static(uploadsDir));
 
 // Health check for Render
@@ -74,6 +77,9 @@ app.use('/api/reactions', reactionRoutes);
 app.use('/api/friends', friendRoutes);
 app.use('/api/follows', followRoutes);
 app.use('/api/users', userRoutes);
+app.use('/api/blocks', blockRoutes);
+app.use('/api/presence', presenceRoutes);
+app.use('/api/recommendations', recommendationRoutes);
 app.use('/api/messages', messageRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/stories', storyRoutes);
