@@ -30,23 +30,15 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Admin';
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-const dbHost = process.env.DB_HOST || 'localhost';
-const sslEnv = String(process.env.DB_SSL || '').toLowerCase();
-const useSsl =
-  sslEnv === 'true' ||
-  sslEnv === '1' ||
-  (sslEnv !== 'false' && /tidbcloud\.com$/i.test(dbHost));
-
 const pool = mysql.createPool({
-  host: dbHost,
+  host: process.env.DB_HOST || 'localhost',
   port: Number(process.env.DB_PORT || 4000),
   user: process.env.DB_USER || 'root',
   password: process.env.DB_PASSWORD || '',
   database: process.env.DB_NAME || 'twikky',
   waitForConnections: true,
   connectionLimit: 12,
-  enableKeepAlive: true,
-  ssl: useSsl ? { minVersion: 'TLSv1.2', rejectUnauthorized: true } : undefined,
+  ssl: process.env.DB_SSL === 'true' ? { minVersion: 'TLSv1.2', rejectUnauthorized: true } : undefined,
 });
 
 const app = express();
@@ -68,10 +60,6 @@ const upload = multer({ storage, limits: { fileSize: 100 * 1024 * 1024 } });
 async function initSchema() {
   const conn = await pool.getConnection();
   try {
-    // TiDB Cloud / legacy tables can reject altering/recreating `users.id` when an existing
-    // FK (`fk_2`, etc.) has a mismatched type. Temporarily relax FK checks during bootstrap
-    // and handle ER_FK_INCOMPATIBLE_COLUMNS (3780) safely if the table already exists.
-    await conn.query('SET FOREIGN_KEY_CHECKS = 0').catch(() => {});
     const ddl = [
       `CREATE TABLE IF NOT EXISTS users (
         id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -286,17 +274,7 @@ async function initSchema() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )`,
     ];
-    for (const sql of ddl) {
-      try {
-        await conn.query(sql);
-      } catch (err) {
-        const isExistingUsersFkConflict =
-          (err && (err.errno === 3780 || err.code === 'ER_FK_INCOMPATIBLE_COLUMNS')) &&
-          /CREATE TABLE IF NOT EXISTS users/i.test(sql);
-        if (!isExistingUsersFkConflict) throw err;
-        console.warn('Skipping users DDL conflict with existing FK constraint (3780); continuing bootstrap.');
-      }
-    }
+    for (const sql of ddl) await conn.query(sql);
 
     // Seed default site admin (email: Admin, password: Admin)
     const [admins] = await conn.query('SELECT id FROM users WHERE email = ?', [ADMIN_EMAIL]);
@@ -318,7 +296,6 @@ async function initSchema() {
       await conn.query(`INSERT IGNORE INTO system_config (cfg_key, cfg_value) VALUES (?, ?)`, [k, v]);
     }
   } finally {
-    await conn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
     conn.release();
   }
 }
@@ -910,105 +887,6 @@ app.put('/api/admin/config', authRequired, adminRequired, async (req, res) => {
     );
   }
   res.json({ ok: true });
-});
-
-// ---- FRONTEND-COMPATIBLE FEED, FRIENDS, THREADS & NOTIFICATIONS ----
-app.get('/api/posts', authRequired, async (req, res) => {
-  try {
-    const groupId = req.query.groupId ? Number(req.query.groupId) : null;
-    const pageId = req.query.pageId ? Number(req.query.pageId) : null;
-    let sql = `
-      SELECT p.*, u.first_name, u.last_name, u.avatar_url AS author_avatar,
-             pg.name AS page_name, pg.avatar_url AS page_avatar,
-             g.name AS group_name
-      FROM posts p
-      JOIN users u ON u.id = p.author_id
-      LEFT JOIN pages pg ON pg.id = p.page_id
-      LEFT JOIN fb_groups g ON g.id = p.group_id
-      WHERE p.is_removed = 0 AND u.is_active = 1
-    `;
-    const params = [];
-    if (groupId) { sql += ' AND p.group_id = ?'; params.push(groupId); }
-    if (pageId) { sql += ' AND p.page_id = ?'; params.push(pageId); }
-    sql += ' ORDER BY p.created_at DESC LIMIT 100';
-    const [rows] = await pool.query(sql, params);
-    res.json(rows);
-  } catch (err) {
-    console.error('get posts error:', err);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-app.get('/api/friends', authRequired, async (req, res) => {
-  try {
-    const uid = req.user.id;
-    const [rows] = await pool.query(
-      `SELECT u.id, u.first_name, u.last_name, u.avatar_url, u.is_online, u.last_seen_at
-       FROM friendships f
-       JOIN users u ON u.id = CASE WHEN f.requester_id = ? THEN f.receiver_id ELSE f.requester_id END
-       WHERE (f.requester_id = ? OR f.receiver_id = ?) AND f.status = 'accepted' AND u.is_active = 1`,
-      [uid, uid, uid]
-    );
-    res.json(rows);
-  } catch (err) {
-    console.error('get friends error:', err);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-app.get('/api/notifications', authRequired, async (req, res) => {
-  try {
-    const [rows] = await pool.query(
-      `SELECT n.*, u.first_name AS actor_first_name, u.last_name AS actor_last_name, u.avatar_url AS actor_avatar
-       FROM notifications n
-       LEFT JOIN users u ON u.id = n.actor_id
-       WHERE n.recipient_id = ? ORDER BY n.created_at DESC LIMIT 50`,
-      [req.user.id]
-    );
-    res.json(rows);
-  } catch (err) {
-    console.error('get notifications error:', err);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-app.get('/api/chats/threads', authRequired, async (req, res) => {
-  try {
-    const [rows] = await pool.query(
-      `SELECT t.*
-       FROM chat_threads t
-       JOIN chat_members cm ON cm.thread_id = t.id
-       WHERE cm.user_id = ?
-       ORDER BY t.created_at DESC LIMIT 50`,
-      [req.user.id]
-    );
-    res.json(rows);
-  } catch (err) {
-    console.error('get threads error:', err);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-app.get('/api/chats/threads/:threadId/messages', authRequired, async (req, res) => {
-  try {
-    const [rows] = await pool.query(
-      `SELECT m.*, u.first_name, u.last_name, u.avatar_url
-       FROM chat_messages m
-       JOIN users u ON u.id = m.sender_id
-       WHERE m.thread_id = ?
-       ORDER BY m.created_at ASC LIMIT 200`,
-      [Number(req.params.threadId)]
-    );
-    res.json(rows);
-  } catch (err) {
-    console.error('get messages error:', err);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-app.use((err, _req, res, _next) => {
-  console.error('Unhandled server error:', err);
-  res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
 });
 
 // ---- HEALTH & STARTUP ----
