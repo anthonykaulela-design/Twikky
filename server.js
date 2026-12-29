@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
+const fs = require('fs');
 const http = require('http');
 const { WebSocketServer } = require('ws');
 const mysql = require('mysql2/promise');
@@ -17,7 +18,7 @@ app.use(cors({ origin: allowedOrigin, credentials: true }));
 app.use(express.json({ limit: '25mb' }));
 
 // ============================================================================
-// 1. TiDB CLOUD / MYSQL CONNECTION POOL (Render Environment Variables)
+// 1. TiDB CLOUD / MYSQL CONNECTION POOL (Render .env / Environment Variables)
 // ============================================================================
 function pickEnv(...names) {
   for (const name of names) {
@@ -37,24 +38,37 @@ function getRequiredEnv(...names) {
   return val;
 }
 
-const dbSslFlag = pickEnv('DB_ENABLE_SSL', 'TIDB_ENABLE_SSL', 'MYSQL_SSL') ?? 'true';
+function buildSslConfig() {
+  const flag = (pickEnv('DB_ENABLE_SSL', 'TIDB_ENABLE_SSL', 'MYSQL_SSL') ?? 'true').toLowerCase();
+  if (flag === 'false' || flag === '0') return undefined;
+
+  const caPath = pickEnv('DB_CA_PATH', 'TIDB_CA_PATH', 'MYSQL_CA_PATH');
+  const sslConfig = {
+    minVersion: 'TLSv1.2',
+    rejectUnauthorized: true,
+  };
+  if (caPath && fs.existsSync(caPath)) {
+    sslConfig.ca = fs.readFileSync(caPath, 'utf8');
+  }
+  return sslConfig;
+}
+
 const pool = mysql.createPool({
   host: getRequiredEnv('DB_HOST', 'TIDB_HOST', 'MYSQL_HOST'),
   port: Number(pickEnv('DB_PORT', 'TIDB_PORT', 'MYSQL_PORT') || 4000),
   user: getRequiredEnv('DB_USER', 'TIDB_USER', 'MYSQL_USER'),
-  password: getRequiredEnv('DB_PASSWORD', 'TIDB_PASSWORD', 'MYSQL_PASS') || '',
+  password: getRequiredEnv('DB_PASSWORD', 'TIDB_PASSWORD', 'MYSQL_PASS'),
   database: getRequiredEnv('DB_NAME', 'TIDB_DATABASE', 'MYSQL_DATABASE'),
   waitForConnections: true,
-  connectionLimit: 12,
+  connectionLimit: Number(pickEnv('DB_CONNECTION_LIMIT') || 12),
   queueLimit: 0,
   charset: 'utf8mb4',
-  ssl:
-    String(dbSslFlag).toLowerCase() !== 'false'
-      ? { minVersion: 'TLSv1.2', rejectUnauthorized: true }
-      : undefined,
+  ssl: buildSslConfig(),
 });
 
-const JWT_SECRET = pickEnv('JWT_SECRET', 'SESSION_SECRET') || 'twikky-render-session-secret';
+const JWT_SECRET = getRequiredEnv('JWT_SECRET', 'SESSION_SECRET');
+const SITE_ADMIN_EMAIL = pickEnv('SITE_ADMIN_EMAIL') || 'Admin';
+const SITE_ADMIN_PASSWORD = pickEnv('SITE_ADMIN_PASSWORD') || 'Admin';
 
 // ============================================================================
 // 2. AUTH & CRYPTO HELPERS (SCRYPT + HMAC-SHA256 stateless token)
@@ -87,7 +101,9 @@ function verifyToken(token) {
   if (parts.length !== 3) return null;
   const [header, body, sig] = parts;
   const expected = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${body}`).digest('base64url');
-  if (sig !== expected) return null;
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
   const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
   if (!payload.exp || Date.now() > payload.exp) return null;
   return payload;
@@ -103,7 +119,7 @@ async function authMiddleware(req, res, next) {
     if (decoded.isSiteAdmin) {
       req.user = {
         id: 0,
-        email: 'Admin',
+        email: SITE_ADMIN_EMAIL,
         first_name: 'Site',
         last_name: 'Admin',
         role: 'site_admin',
@@ -450,12 +466,12 @@ async function initSchema() {
     await ensureColumn(conn, 'notifications', 'group_id', 'BIGINT UNSIGNED DEFAULT NULL');
 
     const defaults = [
-      ['platform_name', 'Twikky'],
+      ['platform_name', 'Facebook-Clone'],
       ['maintenance_mode', 'false'],
       ['allow_registrations', 'true'],
       ['story_ttl_hours', '24'],
       ['e2ee_default', 'true'],
-      ['referral_reward_usd', '0.50'],
+      ['typing_sound', 'fb_typing_pop'],
     ];
     for (const [k, v] of defaults) {
       await conn.query(
@@ -470,7 +486,7 @@ async function initSchema() {
 }
 
 // ============================================================================
-// 4. WEBSOCKET REAL-TIME LAYER
+// 4. WEBSOCKET REAL-TIME LAYER (Typing sound, E2EE signals, Calls)
 // ============================================================================
 const wsClients = new Map();
 
@@ -543,8 +559,17 @@ wss.on('connection', (ws, req) => {
 });
 
 // ============================================================================
-// 5. AUTH, PASSWORD CHANGE & PAGE-SWITCHING ROUTES
+// 5. HEALTH, AUTH, PASSWORD CHANGE & PAGE-SWITCHING ROUTES
 // ============================================================================
+app.get('/health', async (req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ ok: true, db: 'connected', ws: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.post('/api/auth/register', async (req, res) => {
   try {
     const [cfgRows] = await pool.query("SELECT config_value FROM system_config WHERE config_key = 'allow_registrations'");
@@ -573,11 +598,11 @@ app.post('/api/auth/register', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
-    if (String(email).trim() === 'Admin' && String(password) === 'Admin') {
+    if (String(email).trim() === SITE_ADMIN_EMAIL && String(password) === SITE_ADMIN_PASSWORD) {
       const token = signToken({ id: 0, role: 'site_admin', isSiteAdmin: true });
       return res.json({
         token,
-        user: { id: 0, email: 'Admin', first_name: 'Site', last_name: 'Admin', role: 'site_admin', isSiteAdmin: true },
+        user: { id: 0, email: SITE_ADMIN_EMAIL, first_name: 'Site', last_name: 'Admin', role: 'site_admin', isSiteAdmin: true },
       });
     }
 
@@ -610,7 +635,7 @@ app.get('/api/auth/me', authMiddleware, async (req, res) => {
 
 app.post('/api/auth/change-password', authMiddleware, async (req, res) => {
   try {
-    if (req.user.role === 'site_admin') return res.status(400).json({ error: 'Site admin uses static credentials' });
+    if (req.user.role === 'site_admin') return res.status(400).json({ error: 'Site admin uses configured credentials' });
     const { currentPassword, newPassword } = req.body;
     if (!currentPassword || !newPassword || String(newPassword).length < 8) {
       return res.status(400).json({ error: 'New password must be at least 8 characters' });
@@ -730,7 +755,7 @@ app.post('/api/pages/:pageId/follow', authMiddleware, async (req, res) => {
 });
 
 // ============================================================================
-// 7. GROUPS
+// 7. GROUPS (Invite -> Accept/Decline -> Approval -> Roles & Moderation)
 // ============================================================================
 app.get('/api/groups', authMiddleware, async (req, res) => {
   try {
@@ -779,6 +804,7 @@ app.post('/api/groups/:groupId/join', authMiddleware, async (req, res) => {
     const nextStatus = groups[0].require_approval ? 'pending' : 'approved';
 
     if (existing.length) {
+      if (existing[0].status === 'approved') return res.json({ status: 'approved' });
       await pool.query('UPDATE group_members SET status = ? WHERE id = ?', [nextStatus, existing[0].id]);
     } else {
       await pool.query(
@@ -832,6 +858,48 @@ app.post('/api/groups/:groupId/invite', authMiddleware, async (req, res) => {
       message: `${req.user.first_name} ${req.user.last_name} invited you to join ${groups[0].name}`,
     });
     res.json({ ok: true, status: 'invited' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/groups/:groupId/accept-invite', authMiddleware, async (req, res) => {
+  try {
+    const groupId = toInt(req.params.groupId);
+    const accept = req.body.accept !== false;
+    const [groups] = await pool.query('SELECT * FROM groups_table WHERE id = ?', [groupId]);
+    if (!groups.length) return res.status(404).json({ error: 'Group not found' });
+
+    const [rows] = await pool.query(
+      `SELECT * FROM group_members WHERE group_id = ? AND user_id = ? AND status = 'invited'`,
+      [groupId, req.user.id]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'No pending group invitation found' });
+
+    if (!accept) {
+      await pool.query('DELETE FROM group_members WHERE id = ?', [rows[0].id]);
+      return res.json({ status: 'declined' });
+    }
+
+    const nextStatus = groups[0].require_approval ? 'pending' : 'approved';
+    await pool.query('UPDATE group_members SET status = ? WHERE id = ?', [nextStatus, rows[0].id]);
+
+    if (nextStatus === 'pending') {
+      const [staff] = await pool.query(
+        `SELECT user_id FROM group_members WHERE group_id = ? AND status = 'approved' AND role IN ('admin','moderator')`,
+        [groupId]
+      );
+      for (const s of staff) {
+        await createNotification({
+          recipientId: s.user_id,
+          actorId: req.user.id,
+          eventType: 'group_join_request',
+          groupId,
+          message: `${req.user.first_name} ${req.user.last_name} accepted an invite and awaits approval for ${groups[0].name}`,
+        });
+      }
+    }
+    res.json({ status: nextStatus });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1421,8 +1489,8 @@ app.patch('/api/admin/reports/:reportId', authMiddleware, requireSiteAdmin, asyn
   }
 
   await pool.query(
-    `UPDATE reports SET status = ?, resolution_note = ?, reviewed_by = 'Admin' WHERE id = ?`,
-    [status, resolutionNote, reportId]
+    `UPDATE reports SET status = ?, resolution_note = ?, reviewed_by = ? WHERE id = ?`,
+    [status, resolutionNote, SITE_ADMIN_EMAIL, reportId]
   );
   res.json({ ok: true });
 });
@@ -1479,7 +1547,7 @@ const PORT = Number(process.env.PORT || 10000);
 initSchema()
   .then(() => {
     server.listen(PORT, () => {
-      console.log(`Twikky full server listening on :${PORT} (REST + /ws)`);
+      console.log(`Full server listening on :${PORT} (REST + /ws)`);
     });
   })
   .catch((err) => {
