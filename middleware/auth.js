@@ -18,3 +18,5 @@ function auth(req, res, next) {
 auth.auth = auth;
 auth.JWT_SECRET = JWT_SECRET;
 module.exports = auth;
+
+module.exports = { pool, initDB };
