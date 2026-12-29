@@ -93,6 +93,9 @@ app.use((err, _req, res, _next) => {
   console.error('Unhandled server error:', err);
   return res.status(500).json({ error: 'Internal server error.' });
 });
+const searchRoutes = require('./routes/search');
+// ...
+app.use('/api/search', searchRoutes);
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
