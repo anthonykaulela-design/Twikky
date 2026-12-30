@@ -115,7 +115,7 @@ function verifyToken(token) {
   return payload;
 }
 
-// -------------------- Schema Inspection Helpers (No DDL / No Table Creation) --------------------
+// -------------------- Schema Inspection Helpers (No DDL) --------------------
 async function getTableColumns(table) {
   const [rows] = await pool.query(
     `SELECT COLUMN_NAME
@@ -149,7 +149,9 @@ async function authMiddleware(req, res, next) {
 
     const [rows] = await pool.query(`SELECT ${selectCols.join(', ')} FROM users WHERE id = ?`, [decoded.sub]);
     const user = rows[0];
-    if (!user || !user.is_active) return res.status(403).json({ error: 'Account deactivated.' });
+    if (!user || user.is_active === 0 || user.is_active === false) {
+      return res.status(403).json({ error: 'Account deactivated.' });
+    }
     req.user = user;
     req.actAsPageId = req.headers['x-act-as-page'] ? Number(req.headers['x-act-as-page']) : null;
     next();
@@ -163,15 +165,13 @@ function adminOnly(req, res, next) {
   next();
 }
 
-// -------------------- Existing DB Connectivity & Safe Seed Check --------------------
+// -------------------- Existing DB Connectivity & Seed Check --------------------
 async function initDatabase() {
-  // Verify connection without creating or altering tables
   await pool.query('SELECT 1');
 
-  // Seed requested site admin only if users table has required columns
   const userCols = await getTableColumns('users');
   if (userCols.size && userCols.has('email') && userCols.has('password_hash')) {
-    const [adminRows] = await pool.query('SELECT id FROM users WHERE email = ?', ['Admin']);
+    const [adminRows] = await pool.query('SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(?) LIMIT 1', ['Admin']);
     if (!adminRows.length) {
       const insertCols = ['first_name', 'last_name', 'email', 'password_hash'];
       const insertVals = ['Site', 'Admin', 'Admin', hashPassword('Admin')];
@@ -183,12 +183,13 @@ async function initDatabase() {
         insertCols.push('is_active');
         insertVals.push(1);
       }
-      const placeholders = insertCols.map(() => '?').join(', ');
-      await pool.query(`INSERT INTO users (${insertCols.join(', ')}) VALUES (${placeholders})`, insertVals);
+      await pool.query(
+        `INSERT INTO users (${insertCols.join(', ')}) VALUES (${insertCols.map(() => '?').join(', ')})`,
+        insertVals
+      );
     }
   }
 
-  // Seed system_config only if table and expected columns exist
   const configCols = await getTableColumns('system_config');
   if (configCols.has('config_key') && configCols.has('config_value')) {
     await pool.query(
@@ -198,8 +199,6 @@ async function initDatabase() {
        ('recruit_reward_usd', '0.50'),
        ('story_ttl_hours', '24')`
     );
-  } else if (configCols.size) {
-    console.warn('Skipping system_config seed: existing table columns:', Array.from(configCols).join(', '));
   }
 }
 
@@ -213,12 +212,13 @@ app.post('/api/auth/register', async (req, res, next) => {
     if (!firstName || !lastName || !email || !password || password.length < 8) {
       return res.status(400).json({ error: 'Valid name, email, and 8+ char password required.' });
     }
-    const [existing] = await pool.query('SELECT id FROM users WHERE email = ?', [email.trim()]);
+    const cleanEmail = email.trim();
+    const [existing] = await pool.query('SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(?) LIMIT 1', [cleanEmail]);
     if (existing.length) return res.status(409).json({ error: 'Email already registered.' });
 
     const userCols = await getTableColumns('users');
     const cols = ['first_name', 'last_name', 'email', 'password_hash'];
-    const vals = [firstName.trim(), lastName.trim(), email.trim(), hashPassword(password)];
+    const vals = [firstName.trim(), lastName.trim(), cleanEmail, hashPassword(password)];
     if (userCols.has('role')) {
       cols.push('role');
       vals.push('user');
@@ -236,18 +236,42 @@ app.post('/api/auth/register', async (req, res, next) => {
 
 app.post('/api/auth/login', async (req, res, next) => {
   try {
-    const { email, password } = req.body;
-    const [rows] = await pool.query('SELECT * FROM users WHERE email = ?', [String(email || '').trim()]);
-    const user = rows[0];
-    if (!user || !verifyPassword(password || '', user.password_hash)) {
-      return res.status(401).json({ error: 'Invalid credentials.' });
+    const email = String(req.body?.email || '').trim();
+    const password = String(req.body?.password || '');
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required.' });
     }
+
+    const [rows] = await pool.query(
+      'SELECT * FROM users WHERE LOWER(TRIM(email)) = LOWER(?) LIMIT 1',
+      [email]
+    );
+    const user = rows[0];
+    if (!user) return res.status(401).json({ error: 'Invalid credentials.' });
+
     if (user.is_active === 0 || user.is_active === false) {
       return res.status(403).json({ error: 'Account deactivated.' });
     }
+
+    const storedHash = user.password_hash || user.password || '';
+    let valid = false;
+
+    if (storedHash.includes(':')) {
+      valid = verifyPassword(password, storedHash);
+    } else if (storedHash && !storedHash.startsWith('$2')) {
+      const a = Buffer.from(password);
+      const b = Buffer.from(storedHash);
+      valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+      if (valid && Object.prototype.hasOwnProperty.call(user, 'password_hash')) {
+        await pool.query('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(password), user.id]);
+      }
+    }
+
+    if (!valid) return res.status(401).json({ error: 'Invalid credentials.' });
+
     const role = user.role || 'user';
     const token = signToken({ sub: user.id, role });
-    res.json({ token, role });
+    return res.json({ token, role });
   } catch (err) {
     next(err);
   }
