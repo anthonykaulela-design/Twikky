@@ -38,7 +38,7 @@ const uploadDir = path.join(__dirname, 'uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
 app.use('/uploads', express.static(uploadDir, { maxAge: '7d' }));
 
-const indexHtmlPath = ['index_2.html', 'index_4.html', 'index_3.html', 'index.html']
+const indexHtmlPath = ['index_5.html', 'index_2.html', 'index_4.html', 'index_3.html', 'index.html']
   .map((f) => path.join(__dirname, f))
   .find((p) => fs.existsSync(p));
 
@@ -2684,7 +2684,12 @@ if (indexHtmlPath) {
 app.use((req, res) =>
   res.status(404).json({ error: `Route not found: ${req.method} ${req.originalUrl}` })
 );
-app.use((err, _req, res, _next) => res.status(500).json({ error: err?.message || 'Server error' }));
+app.use((err, _req, res, _next) => {
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request body.' });
+  }
+  res.status(err?.status || 500).json({ error: err?.message || 'Server error' });
+});
 
 const PORT = process.env.PORT || 5000;
 initDb()
