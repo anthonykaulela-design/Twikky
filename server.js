@@ -115,6 +115,17 @@ function verifyToken(token) {
   return payload;
 }
 
+// -------------------- Schema Inspection Helpers (No DDL / No Table Creation) --------------------
+async function getTableColumns(table) {
+  const [rows] = await pool.query(
+    `SELECT COLUMN_NAME
+     FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+    [table]
+  );
+  return new Set(rows.map((r) => r.COLUMN_NAME));
+}
+
 async function authMiddleware(req, res, next) {
   try {
     const auth = req.headers.authorization || '';
@@ -122,12 +133,21 @@ async function authMiddleware(req, res, next) {
     const decoded = verifyToken(token);
     if (!decoded) return res.status(401).json({ error: 'Unauthorized' });
 
-    const [rows] = await pool.query(
-      `SELECT id, first_name, last_name, email, role, is_active, avatar_url, cover_url,
-              allow_tagged_on_profile, allow_non_friend_mentions
-       FROM users WHERE id = ?`,
-      [decoded.sub]
-    );
+    const cols = await getTableColumns('users');
+    const selectCols = [
+      'id',
+      cols.has('first_name') ? 'first_name' : "'' AS first_name",
+      cols.has('last_name') ? 'last_name' : "'' AS last_name",
+      'email',
+      cols.has('role') ? 'role' : "'user' AS role",
+      cols.has('is_active') ? 'is_active' : '1 AS is_active',
+      cols.has('avatar_url') ? 'avatar_url' : 'NULL AS avatar_url',
+      cols.has('cover_url') ? 'cover_url' : 'NULL AS cover_url',
+      cols.has('allow_tagged_on_profile') ? 'allow_tagged_on_profile' : '1 AS allow_tagged_on_profile',
+      cols.has('allow_non_friend_mentions') ? 'allow_non_friend_mentions' : '1 AS allow_non_friend_mentions',
+    ];
+
+    const [rows] = await pool.query(`SELECT ${selectCols.join(', ')} FROM users WHERE id = ?`, [decoded.sub]);
     const user = rows[0];
     if (!user || !user.is_active) return res.status(403).json({ error: 'Account deactivated.' });
     req.user = user;
@@ -143,219 +163,44 @@ function adminOnly(req, res, next) {
   next();
 }
 
-// -------------------- Database Bootstrap, Migrations & Seeded Admin --------------------
-async function ensureColumn(table, column, definition) {
-  const [rows] = await pool.query(
-    `SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
-     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
-    [table, column]
-  );
-  if (!rows.length) {
-    await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
-  }
-}
-
+// -------------------- Existing DB Connectivity & Safe Seed Check --------------------
 async function initDatabase() {
-  const statements = [
-    `CREATE TABLE IF NOT EXISTS users (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      first_name VARCHAR(80) NOT NULL,
-      last_name VARCHAR(80) NOT NULL,
-      email VARCHAR(190) NOT NULL UNIQUE,
-      password_hash VARCHAR(255) NOT NULL,
-      role ENUM('user','admin') NOT NULL DEFAULT 'user',
-      is_active TINYINT(1) NOT NULL DEFAULT 1,
-      avatar_url VARCHAR(500) NULL,
-      cover_url VARCHAR(500) NULL,
-      allow_tagged_on_profile TINYINT(1) NOT NULL DEFAULT 1,
-      allow_non_friend_mentions TINYINT(1) NOT NULL DEFAULT 1,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS system_config (
-      config_key VARCHAR(100) PRIMARY KEY,
-      config_value TEXT NOT NULL,
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS friendships (
-      user_id BIGINT NOT NULL,
-      friend_id BIGINT NOT NULL,
-      status ENUM('pending','accepted') NOT NULL DEFAULT 'accepted',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (user_id, friend_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS pages (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      owner_id BIGINT NOT NULL,
-      name VARCHAR(140) NOT NULL,
-      category VARCHAR(80) NOT NULL DEFAULT 'Community',
-      description TEXT NULL,
-      avatar_url VARCHAR(500) NULL,
-      cover_url VARCHAR(500) NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS page_followers (
-      page_id BIGINT NOT NULL,
-      user_id BIGINT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (page_id, user_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS \`groups\` (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      creator_id BIGINT NOT NULL,
-      name VARCHAR(140) NOT NULL,
-      description TEXT NULL,
-      cover_url VARCHAR(500) NULL,
-      privacy ENUM('public','private') NOT NULL DEFAULT 'public',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS group_members (
-      group_id BIGINT NOT NULL,
-      user_id BIGINT NOT NULL,
-      role ENUM('admin','moderator','member') NOT NULL DEFAULT 'member',
-      status ENUM('invited','pending','approved') NOT NULL DEFAULT 'approved',
-      invited_by BIGINT NULL,
-      joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (group_id, user_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS posts (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      author_id BIGINT NOT NULL,
-      page_id BIGINT NULL,
-      group_id BIGINT NULL,
-      shared_post_id BIGINT NULL,
-      content TEXT NOT NULL,
-      media_url VARCHAR(500) NULL,
-      media_type ENUM('image','video','audio') NULL,
-      privacy ENUM('public','friends','only_me') NOT NULL DEFAULT 'friends',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS post_tags (
-      post_id BIGINT NOT NULL,
-      target_user_id BIGINT NOT NULL,
-      tag_type ENUM('tag','mention') NOT NULL DEFAULT 'tag',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (post_id, target_user_id, tag_type)
-    )`,
-    `CREATE TABLE IF NOT EXISTS reactions (
-      post_id BIGINT NOT NULL,
-      user_id BIGINT NOT NULL,
-      type ENUM('like','love','haha','wow','sad','angry') NOT NULL DEFAULT 'like',
-      PRIMARY KEY (post_id, user_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS comments (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      post_id BIGINT NOT NULL,
-      user_id BIGINT NOT NULL,
-      content TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS stories (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      user_id BIGINT NOT NULL,
-      media_url VARCHAR(500) NOT NULL,
-      media_type ENUM('image','video') NOT NULL DEFAULT 'image',
-      caption VARCHAR(255) NULL,
-      expires_at DATETIME NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS story_views (
-      story_id BIGINT NOT NULL,
-      viewer_id BIGINT NOT NULL,
-      viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (story_id, viewer_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS conversations (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      title VARCHAR(140) NULL,
-      is_group TINYINT(1) NOT NULL DEFAULT 0,
-      e2ee_enabled TINYINT(1) NOT NULL DEFAULT 1,
-      created_by BIGINT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS conversation_members (
-      conversation_id BIGINT NOT NULL,
-      user_id BIGINT NOT NULL,
-      public_key TEXT NULL,
-      typing_at DATETIME NULL,
-      joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (conversation_id, user_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS messages (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      conversation_id BIGINT NOT NULL,
-      sender_id BIGINT NOT NULL,
-      body TEXT NOT NULL,
-      media_url VARCHAR(500) NULL,
-      media_type ENUM('text','image','video','audio','voice_note','video_note') NOT NULL DEFAULT 'text',
-      is_e2ee TINYINT(1) NOT NULL DEFAULT 1,
-      envelope_json TEXT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS call_signals (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      conversation_id BIGINT NOT NULL,
-      sender_id BIGINT NOT NULL,
-      call_type ENUM('voice','video') NOT NULL,
-      signal_type ENUM('offer','answer','ice','hangup') NOT NULL,
-      payload_json TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-    `CREATE TABLE IF NOT EXISTS reports (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      reporter_id BIGINT NOT NULL,
-      target_type ENUM('post','user','group_post') NOT NULL,
-      target_id BIGINT NOT NULL,
-      group_id BIGINT NULL,
-      reason VARCHAR(255) NOT NULL,
-      status ENUM('open','resolved','dismissed') NOT NULL DEFAULT 'open',
-      admin_note TEXT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )`,
-  ];
+  // Verify connection without creating or altering tables
+  await pool.query('SELECT 1');
 
-  for (const sql of statements) {
-    await pool.query(sql);
+  // Seed requested site admin only if users table has required columns
+  const userCols = await getTableColumns('users');
+  if (userCols.size && userCols.has('email') && userCols.has('password_hash')) {
+    const [adminRows] = await pool.query('SELECT id FROM users WHERE email = ?', ['Admin']);
+    if (!adminRows.length) {
+      const insertCols = ['first_name', 'last_name', 'email', 'password_hash'];
+      const insertVals = ['Site', 'Admin', 'Admin', hashPassword('Admin')];
+      if (userCols.has('role')) {
+        insertCols.push('role');
+        insertVals.push('admin');
+      }
+      if (userCols.has('is_active')) {
+        insertCols.push('is_active');
+        insertVals.push(1);
+      }
+      const placeholders = insertCols.map(() => '?').join(', ');
+      await pool.query(`INSERT INTO users (${insertCols.join(', ')}) VALUES (${placeholders})`, insertVals);
+    }
   }
 
-  // Idempotent migrations for legacy tables
-  await ensureColumn('users', 'role', "ENUM('user','admin') NOT NULL DEFAULT 'user'");
-  await ensureColumn('users', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
-  await ensureColumn('users', 'avatar_url', 'VARCHAR(500) NULL');
-  await ensureColumn('users', 'cover_url', 'VARCHAR(500) NULL');
-  await ensureColumn('users', 'allow_tagged_on_profile', 'TINYINT(1) NOT NULL DEFAULT 1');
-  await ensureColumn('users', 'allow_non_friend_mentions', 'TINYINT(1) NOT NULL DEFAULT 1');
-
-  await ensureColumn('posts', 'page_id', 'BIGINT NULL');
-  await ensureColumn('posts', 'group_id', 'BIGINT NULL');
-  await ensureColumn('posts', 'shared_post_id', 'BIGINT NULL');
-  await ensureColumn('posts', 'media_type', "ENUM('image','video','audio') NULL");
-
-  await ensureColumn('group_members', 'status', "ENUM('invited','pending','approved') NOT NULL DEFAULT 'approved'");
-  await ensureColumn('group_members', 'invited_by', 'BIGINT NULL');
-
-  await ensureColumn('conversations', 'e2ee_enabled', 'TINYINT(1) NOT NULL DEFAULT 1');
-  await ensureColumn('conversation_members', 'public_key', 'TEXT NULL');
-  await ensureColumn('conversation_members', 'typing_at', 'DATETIME NULL');
-  await ensureColumn('messages', 'is_e2ee', 'TINYINT(1) NOT NULL DEFAULT 1');
-  await ensureColumn('messages', 'envelope_json', 'TEXT NULL');
-
-  // Seed requested site admin (email: Admin, password: Admin)
-  const [adminRows] = await pool.query('SELECT id FROM users WHERE email = ?', ['Admin']);
-  if (!adminRows.length) {
+  // Seed system_config only if table and expected columns exist
+  const configCols = await getTableColumns('system_config');
+  if (configCols.has('config_key') && configCols.has('config_value')) {
     await pool.query(
-      `INSERT INTO users (first_name, last_name, email, password_hash, role, is_active)
-       VALUES ('Site', 'Admin', 'Admin', ?, 'admin', 1)`,
-      [hashPassword('Admin')]
+      `INSERT IGNORE INTO system_config (config_key, config_value) VALUES
+       ('platform_name', 'Twikky'),
+       ('maintenance_mode', 'false'),
+       ('recruit_reward_usd', '0.50'),
+       ('story_ttl_hours', '24')`
     );
+  } else if (configCols.size) {
+    console.warn('Skipping system_config seed: existing table columns:', Array.from(configCols).join(', '));
   }
-
-  await pool.query(
-    `INSERT IGNORE INTO system_config (config_key, config_value) VALUES
-     ('platform_name', 'Twikky'),
-     ('maintenance_mode', 'false'),
-     ('recruit_reward_usd', '0.50'),
-     ('story_ttl_hours', '24')`
-  );
 }
 
 // -------------------- Health --------------------
@@ -371,10 +216,16 @@ app.post('/api/auth/register', async (req, res, next) => {
     const [existing] = await pool.query('SELECT id FROM users WHERE email = ?', [email.trim()]);
     if (existing.length) return res.status(409).json({ error: 'Email already registered.' });
 
+    const userCols = await getTableColumns('users');
+    const cols = ['first_name', 'last_name', 'email', 'password_hash'];
+    const vals = [firstName.trim(), lastName.trim(), email.trim(), hashPassword(password)];
+    if (userCols.has('role')) {
+      cols.push('role');
+      vals.push('user');
+    }
     const [result] = await pool.query(
-      `INSERT INTO users (first_name, last_name, email, password_hash, role)
-       VALUES (?, ?, ?, ?, 'user')`,
-      [firstName.trim(), lastName.trim(), email.trim(), hashPassword(password)]
+      `INSERT INTO users (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+      vals
     );
     const token = signToken({ sub: result.insertId, role: 'user' });
     res.status(201).json({ token });
@@ -391,9 +242,12 @@ app.post('/api/auth/login', async (req, res, next) => {
     if (!user || !verifyPassword(password || '', user.password_hash)) {
       return res.status(401).json({ error: 'Invalid credentials.' });
     }
-    if (!user.is_active) return res.status(403).json({ error: 'Account deactivated.' });
-    const token = signToken({ sub: user.id, role: user.role });
-    res.json({ token, role: user.role });
+    if (user.is_active === 0 || user.is_active === false) {
+      return res.status(403).json({ error: 'Account deactivated.' });
+    }
+    const role = user.role || 'user';
+    const token = signToken({ sub: user.id, role });
+    res.json({ token, role });
   } catch (err) {
     next(err);
   }
@@ -424,13 +278,20 @@ app.patch('/api/auth/password', authMiddleware, async (req, res, next) => {
 app.patch('/api/auth/profile-media', authMiddleware, async (req, res, next) => {
   try {
     const { avatarUrl, coverUrl, allowTaggedOnProfile, allowNonFriendMentions } = req.body;
+    const cols = await getTableColumns('users');
     const updates = [];
     const params = [];
-    if (avatarUrl !== undefined) { updates.push('avatar_url = ?'); params.push(avatarUrl); }
-    if (coverUrl !== undefined) { updates.push('cover_url = ?'); params.push(coverUrl); }
-    if (allowTaggedOnProfile !== undefined) { updates.push('allow_tagged_on_profile = ?'); params.push(allowTaggedOnProfile ? 1 : 0); }
-    if (allowNonFriendMentions !== undefined) { updates.push('allow_non_friend_mentions = ?'); params.push(allowNonFriendMentions ? 1 : 0); }
-    if (!updates.length) return res.status(400).json({ error: 'No fields to update.' });
+    if (avatarUrl !== undefined && cols.has('avatar_url')) { updates.push('avatar_url = ?'); params.push(avatarUrl); }
+    if (coverUrl !== undefined && cols.has('cover_url')) { updates.push('cover_url = ?'); params.push(coverUrl); }
+    if (allowTaggedOnProfile !== undefined && cols.has('allow_tagged_on_profile')) {
+      updates.push('allow_tagged_on_profile = ?');
+      params.push(allowTaggedOnProfile ? 1 : 0);
+    }
+    if (allowNonFriendMentions !== undefined && cols.has('allow_non_friend_mentions')) {
+      updates.push('allow_non_friend_mentions = ?');
+      params.push(allowNonFriendMentions ? 1 : 0);
+    }
+    if (!updates.length) return res.status(400).json({ error: 'No supported fields to update.' });
     params.push(req.user.id);
     await pool.query(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
     res.json({ ok: true });
@@ -620,7 +481,7 @@ app.post('/api/posts', authMiddleware, async (req, res, next) => {
 
     for (const uid of mentionedUserIds) {
       const [uRows] = await pool.query('SELECT allow_non_friend_mentions FROM users WHERE id = ?', [uid]);
-      if (uRows[0]?.allow_non_friend_mentions) {
+      if (uRows[0]?.allow_non_friend_mentions !== 0) {
         await pool.query("INSERT IGNORE INTO post_tags (post_id, target_user_id, tag_type) VALUES (?, ?, 'mention')", [postId, uid]);
       }
     }
@@ -653,7 +514,7 @@ app.get('/api/users/:id/timeline', authMiddleware, async (req, res, next) => {
   try {
     const targetId = Number(req.params.id);
     const [targetRows] = await pool.query('SELECT allow_tagged_on_profile FROM users WHERE id = ?', [targetId]);
-    const allowTagged = targetRows[0]?.allow_tagged_on_profile ? 1 : 0;
+    const allowTagged = targetRows[0]?.allow_tagged_on_profile === 0 ? 0 : 1;
 
     const [rows] = await pool.query(
       `SELECT DISTINCT p.*, u.first_name, u.last_name, u.avatar_url
@@ -882,7 +743,7 @@ app.get('/api/search', authMiddleware, async (req, res, next) => {
   try {
     const q = `%${String(req.query.q || '').trim()}%`;
     const [friends] = await pool.query(
-      "SELECT id, first_name, last_name, avatar_url FROM users WHERE role = 'user' AND (first_name LIKE ? OR last_name LIKE ? OR email LIKE ?) LIMIT 20",
+      "SELECT id, first_name, last_name, avatar_url FROM users WHERE (role = 'user' OR role IS NULL) AND (first_name LIKE ? OR last_name LIKE ? OR email LIKE ?) LIMIT 20",
       [q, q, q]
     );
     const [groups] = await pool.query('SELECT * FROM `groups` WHERE name LIKE ? OR description LIKE ? LIMIT 20', [q, q]);
@@ -927,8 +788,8 @@ app.get('/api/admin/overview', authMiddleware, adminOnly, async (_req, res, next
 
 app.get('/api/admin/users', authMiddleware, adminOnly, async (_req, res, next) => {
   try {
-    const [rows] = await pool.query('SELECT id, first_name, last_name, email, role, is_active, created_at FROM users ORDER BY id DESC');
-    res.json(rows);
+    const [rows] = await pool.query('SELECT * FROM users ORDER BY id DESC');
+    res.json(rows.map(({ password_hash, ...safe }) => safe));
   } catch (err) { next(err); }
 });
 
@@ -962,13 +823,22 @@ app.patch('/api/admin/reports/:id', authMiddleware, adminOnly, async (req, res, 
 
 app.get('/api/admin/config', authMiddleware, adminOnly, async (_req, res, next) => {
   try {
-    const [rows] = await pool.query('SELECT config_key, config_value FROM system_config');
-    res.json(Object.fromEntries(rows.map((r) => [r.config_key, r.config_value])));
+    const cols = await getTableColumns('system_config');
+    if (cols.has('config_key') && cols.has('config_value')) {
+      const [rows] = await pool.query('SELECT config_key, config_value FROM system_config');
+      return res.json(Object.fromEntries(rows.map((r) => [r.config_key, r.config_value])));
+    }
+    const [rows] = await pool.query('SELECT * FROM system_config LIMIT 1');
+    res.json(rows[0] || {});
   } catch (err) { next(err); }
 });
 
 app.put('/api/admin/config', authMiddleware, adminOnly, async (req, res, next) => {
   try {
+    const cols = await getTableColumns('system_config');
+    if (!cols.has('config_key') || !cols.has('config_value')) {
+      return res.status(409).json({ error: 'system_config table uses a custom schema; update it in SQL.' });
+    }
     for (const [k, v] of Object.entries(req.body || {})) {
       await pool.query(
         'INSERT INTO system_config (config_key, config_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)',
