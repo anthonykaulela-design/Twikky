@@ -10,6 +10,7 @@ const mysql = require('mysql2/promise');
 const multer = require('multer');
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '15mb' }));
@@ -18,6 +19,10 @@ app.use(morgan('combined'));
 const uploadDir = path.join(__dirname, 'uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
 app.use('/uploads', express.static(uploadDir, { maxAge: '7d' }));
+
+const indexHtmlPath = ['index_4.html', 'index_3.html', 'index.html']
+  .map((f) => path.join(__dirname, f))
+  .find((p) => fs.existsSync(p));
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -227,6 +232,27 @@ async function isBlocked(blockerId, blockedId, type = null) {
 async function initDb() {
   await pool.query('SELECT 1');
 
+  await pool.query(`CREATE TABLE IF NOT EXISTS users (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    first_name VARCHAR(80) NOT NULL,
+    last_name VARCHAR(80) NOT NULL,
+    email VARCHAR(180) NOT NULL UNIQUE,
+    phone VARCHAR(40) DEFAULT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    avatar_url VARCHAR(500) DEFAULT NULL,
+    cover_url VARCHAR(500) DEFAULT NULL,
+    bio TEXT DEFAULT NULL,
+    about TEXT DEFAULT NULL,
+    relationship_status VARCHAR(60) DEFAULT NULL,
+    school VARCHAR(140) DEFAULT NULL,
+    university VARCHAR(140) DEFAULT NULL,
+    stats_visibility VARCHAR(24) NOT NULL DEFAULT 'everyone',
+    contacts_consent TINYINT(1) NOT NULL DEFAULT 0,
+    is_online TINYINT(1) NOT NULL DEFAULT 0,
+    last_seen_at TIMESTAMP NULL DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
+
   await ensureColumn('users', 'role', "VARCHAR(32) NOT NULL DEFAULT 'user'");
   await ensureColumn('users', 'username', 'VARCHAR(80) DEFAULT NULL');
   await ensureColumn('users', 'location', 'VARCHAR(140) DEFAULT NULL');
@@ -246,6 +272,24 @@ async function initDb() {
   await ensureColumn('users', 'referred_by', 'BIGINT DEFAULT NULL');
   await ensureColumn('users', 'referral_balance_usd', 'DECIMAL(10,2) NOT NULL DEFAULT 0.00');
 
+  await pool.query(`CREATE TABLE IF NOT EXISTS friendships (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    requester_id BIGINT NOT NULL,
+    addressee_id BIGINT NOT NULL,
+    status ENUM('pending','accepted','declined') NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_friend_pair (requester_id, addressee_id)
+  )`);
+
+  await pool.query(`CREATE TABLE IF NOT EXISTS posts (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    author_id BIGINT NOT NULL,
+    content TEXT,
+    media_url VARCHAR(500) DEFAULT NULL,
+    media_type VARCHAR(24) DEFAULT NULL,
+    privacy ENUM('public','friends','only_me') NOT NULL DEFAULT 'friends',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
   await ensureColumn('posts', 'group_id', 'BIGINT DEFAULT NULL');
   await ensureColumn('posts', 'page_id', 'BIGINT DEFAULT NULL');
   await ensureColumn('posts', 'link_url', 'VARCHAR(500) DEFAULT NULL');
@@ -255,8 +299,52 @@ async function initDb() {
   await ensureColumn('posts', 'is_sponsored', 'TINYINT(1) NOT NULL DEFAULT 0');
   await ensureColumn('posts', 'moderation_status', "VARCHAR(24) NOT NULL DEFAULT 'active'");
 
+  await pool.query(`CREATE TABLE IF NOT EXISTS comments (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    post_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
   await ensureColumn('comments', 'parent_id', 'BIGINT DEFAULT NULL');
   await ensureColumn('comments', 'updated_at', 'TIMESTAMP NULL DEFAULT NULL');
+
+  await pool.query(`CREATE TABLE IF NOT EXISTS reactions (
+    post_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    type VARCHAR(24) NOT NULL DEFAULT 'like',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (post_id, user_id)
+  )`);
+
+  await pool.query(`CREATE TABLE IF NOT EXISTS stories (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    media_url VARCHAR(500) NOT NULL,
+    media_type VARCHAR(24) NOT NULL DEFAULT 'image',
+    caption VARCHAR(255) DEFAULT '',
+    privacy ENUM('public','friends') NOT NULL DEFAULT 'public',
+    expires_at TIMESTAMP NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
+
+  await pool.query(`CREATE TABLE IF NOT EXISTS \`groups\` (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    creator_id BIGINT NOT NULL,
+    name VARCHAR(160) NOT NULL,
+    description TEXT,
+    privacy ENUM('public','private') NOT NULL DEFAULT 'public',
+    cover_url VARCHAR(500) DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS group_members (
+    group_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    role VARCHAR(24) NOT NULL DEFAULT 'member',
+    status VARCHAR(24) NOT NULL DEFAULT 'approved',
+    joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (group_id, user_id)
+  )`);
 
   await pool.query(`CREATE TABLE IF NOT EXISTS direct_messages (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -536,7 +624,11 @@ async function initDb() {
   )`);
 }
 
-app.get('/health', (_req, res) => res.json({ ok: true }));
+app.get('/health', (_req, res) => res.json({ ok: true, server: 'server_3.js' }));
+
+if (indexHtmlPath) {
+  app.get('/', (_req, res) => res.sendFile(indexHtmlPath));
+}
 
 // ============================================================
 // 1-TO-1 & GROUP AUDIO / VIDEO CALLING (WebRTC Signaling + SSE)
@@ -1676,7 +1768,16 @@ app.get('/api/search', auth, async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+app.use((req, res) => {
+  res.status(404).json({ error: `Route not found: ${req.method} ${req.originalUrl}`, server: 'server_3.js' });
+});
+
 app.use((err, _req, res, _next) => res.status(500).json({ error: err?.message || 'Server error' }));
 
 const PORT = process.env.PORT || 5000;
-initDb().then(() => app.listen(PORT, () => console.log(`Twikky backend listening on ${PORT}`)));
+initDb()
+  .then(() => app.listen(PORT, () => console.log(`Twikky backend (server_3.js) listening on ${PORT}`)))
+  .catch((err) => {
+    console.error('Failed to initialize DB:', err);
+    process.exit(1);
+  });
