@@ -43,7 +43,7 @@ const pool = mysql.createPool({
 });
 
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-env';
-const hashPassword = (p) => `${crypto.randomBytes(16).toString('hex')}:${crypto.scryptSync(String(p).toLowerCase(), 'salt', 64).toString('hex')}`;
+
 function makeHash(plain) {
   const salt = crypto.randomBytes(16).toString('hex');
   return `${salt}:${crypto.scryptSync(String(plain), salt, 64).toString('hex')}`;
@@ -51,8 +51,8 @@ function makeHash(plain) {
 function verifyHash(plain, stored) {
   const [salt, key] = String(stored || '').split(':');
   if (!salt || !key) return false;
-  const a = crypto.scryptSync(String(plain).toLowerCase(), salt, 64);
   const b = Buffer.from(key, 'hex');
+  const a = crypto.scryptSync(String(plain).toLowerCase(), salt, 64);
   if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
   const c = crypto.scryptSync(String(plain), salt, 64);
   return c.length === b.length && crypto.timingSafeEqual(c, b);
@@ -75,12 +75,30 @@ function verifyToken(t) {
 const colCache = new Map();
 async function getCols(table) {
   if (colCache.has(table)) return colCache.get(table);
-  const [rows] = await pool.query(`SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`, [table]);
+  const [rows] = await pool.query(
+    'SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+    [table]
+  );
   const set = new Set(rows.map((r) => r.COLUMN_NAME));
   colCache.set(table, set);
   return set;
 }
 const tableExists = async (t) => (await getCols(t)).size > 0;
+
+async function getFriendPairCols() {
+  const cols = await getCols('friendships');
+  const senders = ['requester_id', 'user_id'].filter((c) => cols.has(c));
+  const receivers = ['addressee_id', 'friend_id'].filter((c) => cols.has(c));
+  return { cols, senders, receivers };
+}
+
+async function getGroupOwnerCol() {
+  const cols = await getCols('groups');
+  for (const c of ['creator_id', 'owner_id', 'created_by', 'user_id']) {
+    if (cols.has(c)) return c;
+  }
+  return null;
+}
 
 async function auth(req, res, next) {
   const hdr = req.headers.authorization || '';
@@ -95,12 +113,28 @@ async function auth(req, res, next) {
 
 async function areFriends(a, b) {
   if (!(await tableExists('friendships'))) return false;
-  const cols = await getCols('friendships');
-  const uCol = cols.has('user_id') ? 'user_id' : 'requester_id';
-  const fCol = cols.has('friend_id') ? 'friend_id' : 'addressee_id';
+  const { senders, receivers } = await getFriendPairCols();
+  if (!senders.length || !receivers.length) return false;
+  const conds = [];
+  const params = [];
+  for (const s of senders) {
+    for (const r of receivers) {
+      conds.push(`((${s} = ? AND ${r} = ?) OR (${s} = ? AND ${r} = ?))`);
+      params.push(a, b, b, a);
+    }
+  }
   const [rows] = await pool.query(
-    `SELECT 1 FROM friendships WHERE ((${uCol} = ? AND ${fCol} = ?) OR (${uCol} = ? AND ${fCol} = ?)) AND status = 'accepted' LIMIT 1`,
-    [a, b, b, a]
+    `SELECT 1 FROM friendships WHERE (${conds.join(' OR ')}) AND status = 'accepted' LIMIT 1`,
+    params
+  );
+  return rows.length > 0;
+}
+
+async function isFollowing(followerId, targetId) {
+  if (!(await tableExists('user_follows'))) return false;
+  const [rows] = await pool.query(
+    'SELECT 1 FROM user_follows WHERE follower_id = ? AND following_id = ? LIMIT 1',
+    [followerId, targetId]
   );
   return rows.length > 0;
 }
@@ -152,6 +186,22 @@ async function initDb() {
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uq_block (blocker_id, blocked_id, block_type)
   )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS user_follows (
+    follower_id BIGINT NOT NULL,
+    following_id BIGINT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (follower_id, following_id)
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS pages (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    owner_id BIGINT NOT NULL,
+    name VARCHAR(160) NOT NULL,
+    category VARCHAR(80) DEFAULT 'Community',
+    description TEXT,
+    avatar_url VARCHAR(500) DEFAULT NULL,
+    cover_url VARCHAR(500) DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
 }
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
@@ -160,10 +210,15 @@ app.get('/health', (_req, res) => res.json({ ok: true }));
 app.post('/api/auth/register', async (req, res, next) => {
   try {
     const { firstName, lastName, email, password } = req.body;
-    if (!firstName || !lastName || !email || !password || password.length < 8) return res.status(400).json({ error: 'Invalid registration fields.' });
+    if (!firstName || !lastName || !email || !password || password.length < 8) {
+      return res.status(400).json({ error: 'Invalid registration fields.' });
+    }
     const [ex] = await pool.query('SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(?) LIMIT 1', [email]);
     if (ex.length) return res.status(409).json({ error: 'Email already registered.' });
-    const [r] = await pool.query('INSERT INTO users (first_name, last_name, email, password_hash) VALUES (?, ?, ?, ?)', [firstName.trim(), lastName.trim(), email.trim(), makeHash(password)]);
+    const [r] = await pool.query(
+      'INSERT INTO users (first_name, last_name, email, password_hash) VALUES (?, ?, ?, ?)',
+      [firstName.trim(), lastName.trim(), email.trim(), makeHash(password)]
+    );
     res.status(201).json({ token: signToken(r.insertId) });
   } catch (e) { next(e); }
 });
@@ -173,12 +228,15 @@ app.post('/api/auth/login', async (req, res, next) => {
     const { email, password } = req.body;
     const [rows] = await pool.query('SELECT * FROM users WHERE LOWER(TRIM(email)) = LOWER(?) LIMIT 1', [email]);
     const u = rows[0];
-    if (!u || !verifyHash(password, u.password_hash || u.password || '')) return res.status(401).json({ error: 'Invalid credentials.' });
+    if (!u || !verifyHash(password, u.password_hash || u.password || '')) {
+      return res.status(401).json({ error: 'Invalid credentials.' });
+    }
     res.json({ token: signToken(u.id, u.role || 'user') });
   } catch (e) { next(e); }
 });
 
 app.get('/api/auth/me', auth, (req, res) => res.json(req.user));
+
 app.patch('/api/auth/profile-media', auth, async (req, res, next) => {
   try {
     const cols = await getCols('users');
@@ -195,10 +253,13 @@ app.patch('/api/auth/profile-media', auth, async (req, res, next) => {
 app.patch('/api/users/me', auth, async (req, res, next) => {
   try {
     const cols = await getCols('users');
-    const allowed = ['first_name','last_name','phone','relationship_status','school','university','bio','about','stats_visibility'];
+    const allowed = ['first_name', 'last_name', 'phone', 'relationship_status', 'school', 'university', 'bio', 'about', 'stats_visibility'];
     const sets = [], vals = [];
     for (const k of allowed) {
-      if (req.body[k] !== undefined && cols.has(k)) { sets.push(`${k} = ?`); vals.push(req.body[k] === '' ? null : String(req.body[k]).trim()); }
+      if (req.body[k] !== undefined && cols.has(k)) {
+        sets.push(`${k} = ?`);
+        vals.push(req.body[k] === '' ? null : String(req.body[k]).trim());
+      }
     }
     if (sets.length) { vals.push(req.user.id); await pool.query(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, vals); }
     const [rows] = await pool.query('SELECT * FROM users WHERE id = ?', [req.user.id]);
@@ -210,14 +271,42 @@ app.patch('/api/users/me', auth, async (req, res, next) => {
 app.get('/api/users/:id', auth, async (req, res, next) => {
   try {
     const targetId = Number(req.params.id);
-    if (await isBlocked(targetId, req.user.id, 'profile')) return res.status(403).json({ error: 'Profile unavailable.' });
+    const uid = Number(req.user.id);
+    if (targetId !== uid && (await isBlocked(targetId, uid, 'profile'))) {
+      return res.status(403).json({ error: 'Profile unavailable.' });
+    }
     const [rows] = await pool.query('SELECT * FROM users WHERE id = ?', [targetId]);
     if (!rows[0]) return res.status(404).json({ error: 'Not found.' });
     const { password_hash, password, ...user } = rows[0];
-    const friend = await areFriends(req.user.id, targetId);
-    const msgBlocked = await isBlocked(req.user.id, targetId, 'messages');
-    const [posts] = await pool.query('SELECT p.*, u.first_name, u.last_name, u.avatar_url FROM posts p JOIN users u ON u.id = p.author_id WHERE p.author_id = ? ORDER BY p.created_at DESC', [targetId]);
-    res.json({ user, relationship: { is_friend: friend, is_following: false }, stats: { can_see_stats: true, friends_count: 0, followers_count: 0 }, block_state: { aBlockedBMessages: msgBlocked }, posts });
+
+    const isSelf = targetId === uid;
+    const friend = isSelf ? false : await areFriends(uid, targetId);
+    const following = isSelf ? false : await isFollowing(uid, targetId);
+    const canSeePrivate = isSelf || friend || following;
+    const msgBlocked = await isBlocked(uid, targetId, 'messages');
+
+    const postCols = await getCols('posts');
+    const hasPrivacy = postCols.has('privacy');
+    const postSql = canSeePrivate || !hasPrivacy
+      ? 'SELECT p.*, u.first_name, u.last_name, u.avatar_url FROM posts p JOIN users u ON u.id = p.author_id WHERE p.author_id = ? ORDER BY p.created_at DESC'
+      : "SELECT p.*, u.first_name, u.last_name, u.avatar_url FROM posts p JOIN users u ON u.id = p.author_id WHERE p.author_id = ? AND p.privacy = 'public' ORDER BY p.created_at DESC";
+    const [posts] = await pool.query(postSql, [targetId]);
+
+    const storyCols = await getCols('stories');
+    const hasStoryPrivacy = storyCols.has('privacy');
+    const storySql = canSeePrivate || !hasStoryPrivacy
+      ? 'SELECT s.*, u.first_name, u.last_name FROM stories s JOIN users u ON u.id = s.user_id WHERE s.user_id = ? AND s.expires_at > NOW() ORDER BY s.created_at DESC'
+      : "SELECT s.*, u.first_name, u.last_name FROM stories s JOIN users u ON u.id = s.user_id WHERE s.user_id = ? AND s.expires_at > NOW() AND s.privacy = 'public' ORDER BY s.created_at DESC";
+    const [stories] = await pool.query(storySql, [targetId]).catch(() => [[]]);
+
+    res.json({
+      user,
+      relationship: { is_friend: friend, is_following: following },
+      stats: { can_see_stats: true, friends_count: 0, followers_count: 0 },
+      block_state: { aBlockedBMessages: msgBlocked },
+      posts,
+      stories,
+    });
   } catch (e) { next(e); }
 });
 
@@ -228,35 +317,63 @@ app.post('/api/upload', auth, upload.single('file'), (req, res) => {
   res.status(201).json({ url: `/uploads/${req.file.filename}`, mediaType });
 });
 
-// Friends
+// Friends (Schema-safe for requester_id/addressee_id AND user_id/friend_id)
 app.get('/api/friends', auth, async (req, res, next) => {
   try {
-    const cols = await getCols('friendships');
-    const uCol = cols.has('user_id') ? 'user_id' : 'requester_id';
-    const fCol = cols.has('friend_id') ? 'friend_id' : 'addressee_id';
-    const [rows] = await pool.query(`SELECT u.id, u.first_name, u.last_name, u.avatar_url, u.is_online, u.last_seen_at FROM friendships f JOIN users u ON u.id = IF(f.${uCol}=?, f.${fCol}, f.${uCol}) WHERE (f.${uCol}=? OR f.${fCol}=?) AND f.status='accepted'`, [req.user.id, req.user.id, req.user.id]);
+    const uid = Number(req.user.id);
+    const { senders, receivers } = await getFriendPairCols();
+    if (!senders.length || !receivers.length) return res.json([]);
+    const s = senders[0], r = receivers[0];
+    const [rows] = await pool.query(
+      `SELECT DISTINCT u.id, u.first_name, u.last_name, u.avatar_url, u.is_online, u.last_seen_at
+       FROM friendships f
+       JOIN users u ON u.id = IF(f.${s} = ?, f.${r}, f.${s})
+       WHERE (f.${s} = ? OR f.${r} = ?) AND f.status = 'accepted'`,
+      [uid, uid, uid]
+    );
     res.json(rows);
   } catch (e) { next(e); }
 });
+
 app.get('/api/friends/requests', auth, async (req, res, next) => {
   try {
-    const cols = await getCols('friendships');
-    const uCol = cols.has('user_id') ? 'user_id' : 'requester_id';
-    const fCol = cols.has('friend_id') ? 'friend_id' : 'addressee_id';
-    const [rows] = await pool.query(`SELECT f.id AS request_id, u.id, u.first_name, u.last_name FROM friendships f JOIN users u ON u.id = f.${uCol} WHERE f.${fCol}=? AND f.status='pending'`, [req.user.id]);
+    const uid = Number(req.user.id);
+    const { senders, receivers } = await getFriendPairCols();
+    if (!senders.length || !receivers.length) return res.json([]);
+    const s = senders[0], r = receivers[0];
+    const [rows] = await pool.query(
+      `SELECT f.id AS request_id, u.id, u.first_name, u.last_name
+       FROM friendships f JOIN users u ON u.id = f.${s}
+       WHERE f.${r} = ? AND f.status = 'pending'`,
+      [uid]
+    );
     res.json(rows);
   } catch (e) { next(e); }
 });
+
 app.post('/api/friends/request', auth, async (req, res, next) => {
   try {
+    const uid = Number(req.user.id);
     const targetId = Number(req.body.receiverId);
-    const cols = await getCols('friendships');
-    const uCol = cols.has('user_id') ? 'user_id' : 'requester_id';
-    const fCol = cols.has('friend_id') ? 'friend_id' : 'addressee_id';
-    await pool.query(`INSERT INTO friendships (${uCol}, ${fCol}, status) VALUES (?, ?, 'pending') ON DUPLICATE KEY UPDATE status = IF(status='accepted','accepted','pending')`, [req.user.id, targetId]);
+    if (!targetId || targetId === uid) return res.status(400).json({ error: 'Invalid user.' });
+    const { cols, senders, receivers } = await getFriendPairCols();
+    const insertCols = [];
+    const insertVals = [];
+    if (cols.has('requester_id')) { insertCols.push('requester_id'); insertVals.push(uid); }
+    if (cols.has('addressee_id')) { insertCols.push('addressee_id'); insertVals.push(targetId); }
+    if (cols.has('user_id') && !insertCols.includes('user_id')) { insertCols.push('user_id'); insertVals.push(uid); }
+    if (cols.has('friend_id') && !insertCols.includes('friend_id')) { insertCols.push('friend_id'); insertVals.push(targetId); }
+    insertCols.push('status');
+    insertVals.push('pending');
+    await pool.query(
+      `INSERT INTO friendships (${insertCols.join(', ')}) VALUES (${insertCols.map(() => '?').join(', ')})
+       ON DUPLICATE KEY UPDATE status = IF(status='accepted','accepted','pending')`,
+      insertVals
+    );
     res.status(201).json({ ok: true });
   } catch (e) { next(e); }
 });
+
 app.patch('/api/friends/requests/:id', auth, async (req, res, next) => {
   try {
     const action = req.body.action === 'accept' ? 'accepted' : 'declined';
@@ -266,41 +383,64 @@ app.patch('/api/friends/requests/:id', auth, async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// Follows
+app.post('/api/follows/:userId', auth, async (req, res, next) => {
+  try {
+    await pool.query('INSERT IGNORE INTO user_follows (follower_id, following_id) VALUES (?, ?)', [req.user.id, Number(req.params.userId)]);
+    res.json({ following: true });
+  } catch (e) { next(e); }
+});
+app.delete('/api/follows/:userId', auth, async (req, res, next) => {
+  try {
+    await pool.query('DELETE FROM user_follows WHERE follower_id=? AND following_id=?', [req.user.id, Number(req.params.userId)]);
+    res.json({ following: false });
+  } catch (e) { next(e); }
+});
+
 // Blocks
 app.post('/api/blocks', auth, async (req, res, next) => {
   try {
+    const uid = Number(req.user.id);
     const targetId = Number(req.body.userId);
     const blockType = req.body.blockType === 'messages' ? 'messages' : 'profile';
-    await pool.query('INSERT IGNORE INTO blocks (blocker_id, blocked_id, block_type) VALUES (?, ?, ?)', [req.user.id, targetId, blockType]);
+    await pool.query('INSERT IGNORE INTO blocks (blocker_id, blocked_id, block_type) VALUES (?, ?, ?)', [uid, targetId, blockType]);
     if (blockType === 'profile' && (await tableExists('friendships'))) {
-      const cols = await getCols('friendships');
-      const uCol = cols.has('user_id') ? 'user_id' : 'requester_id';
-      const fCol = cols.has('friend_id') ? 'friend_id' : 'addressee_id';
-      await pool.query(`DELETE FROM friendships WHERE (${uCol}=? AND ${fCol}=?) OR (${uCol}=? AND ${fCol}=?)`, [req.user.id, targetId, targetId, req.user.id]);
+      const { senders, receivers } = await getFriendPairCols();
+      if (senders.length && receivers.length) {
+        const s = senders[0], r = receivers[0];
+        await pool.query(`DELETE FROM friendships WHERE (${s}=? AND ${r}=?) OR (${s}=? AND ${r}=?)`, [uid, targetId, targetId, uid]);
+      }
     }
     res.status(201).json({ ok: true });
   } catch (e) { next(e); }
 });
+
 app.get('/api/blocks', auth, async (req, res, next) => {
   try {
-    const [rows] = await pool.query('SELECT b.blocked_id, b.block_type, u.first_name, u.last_name FROM blocks b JOIN users u ON u.id = b.blocked_id WHERE b.blocker_id = ?', [req.user.id]);
+    const [rows] = await pool.query(
+      'SELECT b.blocked_id, b.block_type, u.first_name, u.last_name FROM blocks b JOIN users u ON u.id = b.blocked_id WHERE b.blocker_id = ?',
+      [req.user.id]
+    );
     res.json(rows);
   } catch (e) { next(e); }
 });
+
 app.delete('/api/blocks/:userId', auth, async (req, res, next) => {
   try {
-    await pool.query('DELETE FROM blocks WHERE blocker_id=? AND blocked_id=? AND block_type=?', [req.user.id, Number(req.params.userId), req.query.type === 'messages' ? 'messages' : 'profile']);
+    await pool.query(
+      'DELETE FROM blocks WHERE blocker_id=? AND blocked_id=? AND block_type=?',
+      [req.user.id, Number(req.params.userId), req.query.type === 'messages' ? 'messages' : 'profile']
+    );
     res.json({ ok: true });
   } catch (e) { next(e); }
 });
 
-// Messages + Message Requests (non-friend DMs go to requests until accepted)
+// Messages + Message Requests
 app.get('/api/messages/inbox', auth, async (req, res, next) => {
   try {
-    const uid = req.user.id;
+    const uid = Number(req.user.id);
     const [rows] = await pool.query(
-      `SELECT dm.*,
-              IF(dm.sender_id = ?, dm.recipient_id, dm.sender_id) AS peer_id,
+      `SELECT dm.*, IF(dm.sender_id = ?, dm.recipient_id, dm.sender_id) AS peer_id,
               u.first_name, u.last_name, u.avatar_url, u.is_online, u.last_seen_at
        FROM direct_messages dm
        JOIN users u ON u.id = IF(dm.sender_id = ?, dm.recipient_id, dm.sender_id)
@@ -316,21 +456,12 @@ app.get('/api/messages/inbox', auth, async (req, res, next) => {
         const friend = await areFriends(uid, pid);
         const isIncomingRequest = Number(r.recipient_id) === uid && Number(r.is_request) === 1 && !friend;
         seen.set(pid, {
-          peer_id: pid,
-          first_name: r.first_name,
-          last_name: r.last_name,
-          avatar_url: r.avatar_url,
-          is_online: r.is_online,
-          last_seen_at: r.last_seen_at,
-          last_body: r.body,
-          last_type: r.message_type,
-          is_request: isIncomingRequest,
-          unread_count: 0,
+          peer_id: pid, first_name: r.first_name, last_name: r.last_name, avatar_url: r.avatar_url,
+          is_online: r.is_online, last_seen_at: r.last_seen_at, last_body: r.body, last_type: r.message_type,
+          is_request: isIncomingRequest, unread_count: 0,
         });
       }
-      if (Number(r.recipient_id) === uid && Number(r.is_read) === 0) {
-        seen.get(pid).unread_count += 1;
-      }
+      if (Number(r.recipient_id) === uid && Number(r.is_read) === 0) seen.get(pid).unread_count += 1;
     }
     const primary = [], requests = [];
     for (const item of seen.values()) (item.is_request ? requests : primary).push(item);
@@ -340,8 +471,7 @@ app.get('/api/messages/inbox', auth, async (req, res, next) => {
 
 app.post('/api/messages/requests/:peerId/accept', auth, async (req, res, next) => {
   try {
-    const peerId = Number(req.params.peerId);
-    await pool.query('UPDATE direct_messages SET is_request = 0 WHERE sender_id = ? AND recipient_id = ?', [peerId, req.user.id]);
+    await pool.query('UPDATE direct_messages SET is_request = 0 WHERE sender_id = ? AND recipient_id = ?', [Number(req.params.peerId), req.user.id]);
     res.json({ ok: true });
   } catch (e) { next(e); }
 });
@@ -370,7 +500,7 @@ app.post('/api/messages/:peerId', auth, async (req, res, next) => {
       [req.user.id, peerId, peerId, req.user.id]
     );
     const isRequest = !friend && priorAccepted.length === 0 ? 1 : 0;
-    const messageType = ['text','image','audio','video'].includes(req.body.messageType) ? req.body.messageType : 'text';
+    const messageType = ['text', 'image', 'audio', 'video'].includes(req.body.messageType) ? req.body.messageType : 'text';
     const [r] = await pool.query(
       'INSERT INTO direct_messages (sender_id, recipient_id, body, media_url, message_type, is_request) VALUES (?, ?, ?, ?, ?, ?)',
       [req.user.id, peerId, req.body.body || '', req.body.mediaUrl || null, messageType, isRequest]
@@ -391,16 +521,52 @@ app.get('/api/presence/unread-summary', auth, async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-// Posts, Stories, Groups, Marketplace, Search
+// Posts (Privacy enforced: self, public, friends, or followers; blocks excluded)
 app.get('/api/posts/feed', auth, async (req, res, next) => {
   try {
-    const [rows] = await pool.query('SELECT p.*, u.first_name, u.last_name, u.avatar_url FROM posts p JOIN users u ON u.id = p.author_id ORDER BY p.created_at DESC LIMIT 100');
+    const uid = Number(req.user.id);
+    const cols = await getCols('posts');
+    const hasPrivacy = cols.has('privacy');
+    const { senders, receivers } = (await tableExists('friendships')) ? await getFriendPairCols() : { senders: [], receivers: [] };
+
+    const clauses = ['p.author_id = ?'];
+    const params = [uid];
+    if (hasPrivacy) clauses.push("p.privacy = 'public'");
+
+    if (senders.length && receivers.length) {
+      const s = senders[0], r = receivers[0];
+      clauses.push(`(p.author_id IN (SELECT IF(${s}=?, ${r}, ${s}) FROM friendships WHERE (${s}=? OR ${r}=?) AND status='accepted')${hasPrivacy ? " AND p.privacy IN ('public','friends')" : ''})`);
+      params.push(uid, uid, uid);
+    }
+    if (await tableExists('user_follows')) {
+      clauses.push(`(p.author_id IN (SELECT following_id FROM user_follows WHERE follower_id = ?)${hasPrivacy ? " AND p.privacy IN ('public','friends')" : ''})`);
+      params.push(uid);
+    }
+
+    let blockSql = '';
+    if (await tableExists('blocks')) {
+      blockSql = " AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.block_type='profile' AND ((b.blocker_id=? AND b.blocked_id=p.author_id) OR (b.blocker_id=p.author_id AND b.blocked_id=?)))";
+      params.push(uid, uid);
+    }
+
+    const [rows] = await pool.query(
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url
+       FROM posts p JOIN users u ON u.id = p.author_id
+       WHERE (${clauses.join(' OR ')}) ${blockSql}
+       ORDER BY p.created_at DESC LIMIT 100`,
+      params
+    );
     res.json(rows);
   } catch (e) { next(e); }
 });
+
 app.post('/api/posts', auth, async (req, res, next) => {
   try {
-    const [r] = await pool.query('INSERT INTO posts (author_id, content, media_url, media_type, privacy) VALUES (?, ?, ?, ?, ?)', [req.user.id, req.body.content || '', req.body.mediaUrl || null, req.body.mediaType || null, req.body.privacy || 'friends']);
+    const privacy = ['public', 'friends', 'only_me'].includes(req.body.privacy) ? req.body.privacy : 'friends';
+    const [r] = await pool.query(
+      'INSERT INTO posts (author_id, content, media_url, media_type, privacy) VALUES (?, ?, ?, ?, ?)',
+      [req.user.id, req.body.content || '', req.body.mediaUrl || null, req.body.mediaType || null, privacy]
+    );
     res.status(201).json({ id: r.insertId });
   } catch (e) { next(e); }
 });
@@ -416,24 +582,138 @@ app.post('/api/reactions/:postId', auth, async (req, res, next) => {
 app.get('/api/posts/:postId/comments', auth, async (req, res, next) => { try { const [r] = await pool.query('SELECT c.*, u.first_name, u.last_name FROM comments c JOIN users u ON u.id=c.user_id WHERE c.post_id=? ORDER BY c.created_at ASC', [Number(req.params.postId)]); res.json(r); } catch (e) { next(e); } });
 app.post('/api/posts/:postId/comments', auth, async (req, res, next) => { try { await pool.query('INSERT INTO comments (post_id, user_id, content) VALUES (?, ?, ?)', [Number(req.params.postId), req.user.id, req.body.content]); res.status(201).json({ ok: true }); } catch (e) { next(e); } });
 
-app.get('/api/stories', auth, async (_req, res, next) => { try { const [r] = await pool.query('SELECT s.*, u.first_name, u.last_name FROM stories s JOIN users u ON u.id=s.user_id WHERE s.expires_at > NOW() ORDER BY s.created_at DESC'); res.json(r); } catch (e) { next(e); } });
-app.post('/api/stories', auth, async (req, res, next) => { try { const [r] = await pool.query('INSERT INTO stories (user_id, media_url, media_type, caption, expires_at) VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR))', [req.user.id, req.body.mediaUrl, req.body.mediaType || 'image', req.body.caption || '']); res.status(201).json({ id: r.insertId }); } catch (e) { next(e); } });
+// Stories (Privacy enforced)
+app.get('/api/stories', auth, async (req, res, next) => {
+  try {
+    const uid = Number(req.user.id);
+    const cols = await getCols('stories');
+    const hasPrivacy = cols.has('privacy');
+    const { senders, receivers } = (await tableExists('friendships')) ? await getFriendPairCols() : { senders: [], receivers: [] };
 
-app.get('/api/groups', auth, async (req, res, next) => { try { const [r] = await pool.query('SELECT g.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) AS member_count FROM `groups` g ORDER BY g.created_at DESC'); res.json(r); } catch (e) { next(e); } });
-app.post('/api/groups', auth, async (req, res, next) => { try { const [r] = await pool.query('INSERT INTO `groups` (creator_id, name, description, privacy) VALUES (?, ?, ?, ?)', [req.user.id, req.body.name, req.body.description || '', req.body.privacy || 'public']); await pool.query("INSERT INTO group_members (group_id, user_id, role, status) VALUES (?, ?, 'admin', 'approved')", [r.insertId, req.user.id]); res.status(201).json({ id: r.insertId }); } catch (e) { next(e); } });
-app.post('/api/groups/:id/join', auth, async (req, res, next) => { try { await pool.query("INSERT INTO group_members (group_id, user_id, role, status) VALUES (?, ?, 'member', 'approved') ON DUPLICATE KEY UPDATE status='approved'", [Number(req.params.id), req.user.id]); res.json({ ok: true }); } catch (e) { next(e); } });
+    const clauses = ['s.user_id = ?'];
+    const params = [uid];
+    if (hasPrivacy) clauses.push("s.privacy = 'public'");
+    if (senders.length && receivers.length) {
+      const s = senders[0], r = receivers[0];
+      clauses.push(`(s.user_id IN (SELECT IF(${s}=?, ${r}, ${s}) FROM friendships WHERE (${s}=? OR ${r}=?) AND status='accepted')${hasPrivacy ? " AND s.privacy IN ('public','friends')" : ''})`);
+      params.push(uid, uid, uid);
+    }
+    if (await tableExists('user_follows')) {
+      clauses.push(`(s.user_id IN (SELECT following_id FROM user_follows WHERE follower_id = ?)${hasPrivacy ? " AND s.privacy IN ('public','friends')" : ''})`);
+      params.push(uid);
+    }
 
-app.get('/api/marketplace', auth, async (_req, res, next) => { try { const [r] = await pool.query('SELECT m.*, u.first_name, u.last_name FROM marketplace_listings m JOIN users u ON u.id=m.seller_id ORDER BY m.created_at DESC'); res.json(r); } catch (e) { next(e); } });
-app.post('/api/marketplace', auth, async (req, res, next) => { try { const [r] = await pool.query('INSERT INTO marketplace_listings (seller_id, title, price, location, description, media_url) VALUES (?, ?, ?, ?, ?, ?)', [req.user.id, req.body.title, Number(req.body.price || 0), req.body.location || '', req.body.description || '', req.body.mediaUrl || null]); res.status(201).json({ id: r.insertId }); } catch (e) { next(e); } });
+    const [r] = await pool.query(
+      `SELECT s.*, u.first_name, u.last_name FROM stories s JOIN users u ON u.id=s.user_id WHERE s.expires_at > NOW() AND (${clauses.join(' OR ')}) ORDER BY s.created_at DESC`,
+      params
+    );
+    res.json(r);
+  } catch (e) { next(e); }
+});
 
-app.get('/api/recommendations/pymk', auth, async (req, res, next) => { try { const [r] = await pool.query('SELECT id, first_name, last_name FROM users WHERE id <> ? LIMIT 12', [req.user.id]); res.json(r); } catch (e) { next(e); } });
+app.post('/api/stories', auth, async (req, res, next) => {
+  try {
+    const cols = await getCols('stories');
+    const privacy = ['public', 'friends'].includes(req.body.privacy) ? req.body.privacy : 'public';
+    const insertCols = ['user_id', 'media_url', 'media_type', 'caption', 'expires_at'];
+    const insertVals = [req.user.id, req.body.mediaUrl, req.body.mediaType || 'image', req.body.caption || '', new Date(Date.now() + 86400e3)];
+    if (cols.has('privacy')) { insertCols.push('privacy'); insertVals.push(privacy); }
+    const [r] = await pool.query(
+      `INSERT INTO stories (${insertCols.join(', ')}) VALUES (${insertCols.map(() => '?').join(', ')})`,
+      insertVals
+    );
+    res.status(201).json({ id: r.insertId });
+  } catch (e) { next(e); }
+});
+
+// Groups (Schema-safe creator/owner column)
+app.get('/api/groups', auth, async (req, res, next) => {
+  try {
+    const [r] = await pool.query('SELECT g.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) AS member_count FROM `groups` g ORDER BY g.created_at DESC');
+    res.json(r);
+  } catch (e) { next(e); }
+});
+
+app.post('/api/groups', auth, async (req, res, next) => {
+  try {
+    const cols = await getCols('groups');
+    const ownerCol = await getGroupOwnerCol();
+    const insertCols = [];
+    const insertVals = [];
+    if (ownerCol) { insertCols.push(ownerCol); insertVals.push(req.user.id); }
+    insertCols.push('name'); insertVals.push(req.body.name);
+    if (cols.has('description')) { insertCols.push('description'); insertVals.push(req.body.description || ''); }
+    if (cols.has('privacy')) { insertCols.push('privacy'); insertVals.push(req.body.privacy || 'public'); }
+    const [r] = await pool.query(
+      `INSERT INTO \`groups\` (${insertCols.join(', ')}) VALUES (${insertCols.map(() => '?').join(', ')})`,
+      insertVals
+    );
+    await pool.query("INSERT INTO group_members (group_id, user_id, role, status) VALUES (?, ?, 'admin', 'approved')", [r.insertId, req.user.id]).catch(() => {});
+    res.status(201).json({ id: r.insertId });
+  } catch (e) { next(e); }
+});
+
+app.post('/api/groups/:id/join', auth, async (req, res, next) => {
+  try {
+    await pool.query("INSERT INTO group_members (group_id, user_id, role, status) VALUES (?, ?, 'member', 'approved') ON DUPLICATE KEY UPDATE status='approved'", [Number(req.params.id), req.user.id]);
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// Marketplace & PYMK
+app.get('/api/marketplace', auth, async (_req, res, next) => {
+  try { const [r] = await pool.query('SELECT m.*, u.first_name, u.last_name FROM marketplace_listings m JOIN users u ON u.id=m.seller_id ORDER BY m.created_at DESC'); res.json(r); } catch (e) { next(e); }
+});
+app.post('/api/marketplace', auth, async (req, res, next) => {
+  try { const [r] = await pool.query('INSERT INTO marketplace_listings (seller_id, title, price, location, description, media_url) VALUES (?, ?, ?, ?, ?, ?)', [req.user.id, req.body.title, Number(req.body.price || 0), req.body.location || '', req.body.description || '', req.body.mediaUrl || null]); res.status(201).json({ id: r.insertId }); } catch (e) { next(e); }
+});
+app.get('/api/recommendations/pymk', auth, async (req, res, next) => {
+  try { const [r] = await pool.query('SELECT id, first_name, last_name FROM users WHERE id <> ? LIMIT 12', [req.user.id]); res.json(r); } catch (e) { next(e); }
+});
+
+// Search: People, Posts (public + own/friends/following), Pages & Groups
 app.get('/api/search', auth, async (req, res, next) => {
   try {
+    const uid = Number(req.user.id);
     const q = `%${String(req.query.q || '').trim()}%`;
-    const [users] = await pool.query('SELECT id, first_name, last_name, email FROM users WHERE first_name LIKE ? OR last_name LIKE ? OR email LIKE ? LIMIT 20', [q, q, q]);
-    const [groups] = await pool.query('SELECT * FROM `groups` WHERE name LIKE ? LIMIT 20', [q]);
-    const [posts] = await pool.query('SELECT p.*, u.first_name, u.last_name FROM posts p JOIN users u ON u.id=p.author_id WHERE p.content LIKE ? LIMIT 20', [q]);
-    res.json({ users, groups, posts });
+    const [users] = await pool.query(
+      `SELECT id, first_name, last_name, email, avatar_url FROM users
+       WHERE (first_name LIKE ? OR last_name LIKE ? OR email LIKE ?)
+       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.block_type='profile' AND ((b.blocker_id=? AND b.blocked_id=users.id) OR (b.blocker_id=users.id AND b.blocked_id=?)))
+       LIMIT 20`,
+      [q, q, q, uid, uid]
+    );
+    const [groups] = (await tableExists('groups'))
+      ? await pool.query('SELECT * FROM `groups` WHERE name LIKE ? OR description LIKE ? LIMIT 20', [q, q])
+      : [[]];
+    const [pages] = (await tableExists('pages'))
+      ? await pool.query('SELECT * FROM pages WHERE name LIKE ? OR description LIKE ? LIMIT 20', [q, q])
+      : [[]];
+
+    const postCols = await getCols('posts');
+    const hasPrivacy = postCols.has('privacy');
+    const { senders, receivers } = (await tableExists('friendships')) ? await getFriendPairCols() : { senders: [], receivers: [] };
+    const visClauses = ['p.author_id = ?'];
+    const visParams = [uid];
+    if (hasPrivacy) visClauses.push("p.privacy = 'public'");
+    if (senders.length && receivers.length) {
+      const s = senders[0], r = receivers[0];
+      visClauses.push(`(p.author_id IN (SELECT IF(${s}=?, ${r}, ${s}) FROM friendships WHERE (${s}=? OR ${r}=?) AND status='accepted')${hasPrivacy ? " AND p.privacy IN ('public','friends')" : ''})`);
+      visParams.push(uid, uid, uid);
+    }
+    if (await tableExists('user_follows')) {
+      visClauses.push(`(p.author_id IN (SELECT following_id FROM user_follows WHERE follower_id = ?)${hasPrivacy ? " AND p.privacy IN ('public','friends')" : ''})`);
+      visParams.push(uid);
+    }
+
+    const [posts] = await pool.query(
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url
+       FROM posts p JOIN users u ON u.id=p.author_id
+       WHERE p.content LIKE ? AND (${visClauses.join(' OR ')})
+       ORDER BY p.created_at DESC LIMIT 20`,
+      [q, ...visParams]
+    );
+    res.json({ users, groups, pages, posts });
   } catch (e) { next(e); }
 });
 
