@@ -1,729 +1,886 @@
+// Twikky Backend Server (Node.js + Express + MySQL/TiDB + JWT + Socket.IO)
+require('dotenv').config();
+
 const express = require('express');
+const http = require('http');
 const cors = require('cors');
-const multer = require('multer');
+const cookieParser = require('cookie-parser');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const fs = require('fs');
-const path = require('path');
+const mysql = require('mysql2/promise');
+const { Server } = require('socket.io');
 
 const app = express();
+const server = http.createServer(app);
+
+// Environment configuration
 const PORT = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET || 'twikky-dev-secret-change-in-prod';
+const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-render-env';
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
+const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || '*';
 
-const DATA_DIR = path.join(__dirname, 'data');
-const UPLOAD_DIR = path.join(__dirname, 'uploads');
-const DB_FILE = path.join(DATA_DIR, 'db.json');
+const dbConfig = {
+  host: process.env.DB_HOST,
+  port: Number(process.env.DB_PORT || 4000),
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_NAME,
+  ssl: process.env.DB_SSL === 'false' ? undefined : { rejectUnauthorized: true },
+  waitForConnections: true,
+  connectionLimit: 10,
+  queueLimit: 0
+};
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+const pool = mysql.createPool(dbConfig);
 
-app.use(cors());
-app.use(express.json({ limit: '20mb' }));
-app.use('/uploads', express.static(UPLOAD_DIR));
-app.use(express.static(__dirname));
+// Middleware
+app.use(cors({
+  origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',').map(s => s.trim()),
+  credentials: true
+}));
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.use(cookieParser());
 
-const storage = multer.diskStorage({
-  destination: (_, __, cb) => cb(null, UPLOAD_DIR),
-  filename: (_, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase() || '.bin';
-    cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
-  },
+// Socket.IO for online presence, chat, and WebRTC voice/video call signaling
+const io = new Server(server, {
+  cors: {
+    origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',').map(s => s.trim()),
+    credentials: true
+  }
 });
-const upload = multer({ storage, limits: { fileSize: 50 * 1024 * 1024 } });
 
-function seedDb() {
-  const hash = bcrypt.hashSync('Password123!', 10);
-  return {
-    seq: 1000,
-    users: [
-      {
-        id: 1,
-        first_name: 'Tebogo',
-        last_name: 'Kaulela',
-        email: 'tebogo@example.com',
-        password_hash: hash,
-        location: 'Kimberley',
-        bio: 'L3 Technologies & L3 Markets · Sol Plaatje',
-        verified: true,
-        online: true,
-      },
-      {
-        id: 2,
-        first_name: 'Cashmere',
-        last_name: 'Norvaland',
-        email: 'cashmere@example.com',
-        password_hash: hash,
-        location: 'Kimberley',
-        bio: 'Member',
-        verified: false,
-        online: true,
-      },
-      {
-        id: 3,
-        first_name: 'Meta',
-        last_name: 'AI',
-        email: 'metaai@twikky.local',
-        password_hash: hash,
-        location: 'Global',
-        bio: 'AI Assistant',
-        verified: true,
-        online: true,
-      },
-    ],
-    friendRequests: [
-      { id: 1, name: 'Wjkdif Akhter', age_label: '1d', mutual: 0, status: 'pending' },
-      { id: 2, name: 'Ali Boss', age_label: '25 w', mutual: 0, status: 'pending' },
-      { id: 3, name: 'Kopano Magwaca', age_label: '18 w', mutual: 8, status: 'pending' },
-      { id: 4, name: 'Desmond Qhumza', age_label: '25 w', mutual: 2, status: 'pending' },
-      { id: 5, name: 'Sydney Seiphehlo', age_label: '1 y', mutual: 0, status: 'pending' },
-    ],
-    friends: [
-      { id: 2, name: 'Cashmere Norvaland', online: true },
-      { id: 10, name: 'Tshepo', online: true },
-      { id: 11, name: 'Thabang', online: true },
-      { id: 12, name: 'Mxolisi', online: true },
-      { id: 13, name: 'Cedric', online: false },
-    ],
-    suggestions: ['Kgomotso Molefe', 'Lerato Dlamini', 'Thabo Mokoena', 'Naledi Chirwa'],
-    invites: [],
-    birthdays: {
-      today: [
-        { id: 1, name: 'Lovemore Leeuw', age: 33 },
-        { id: 2, name: 'Karabo Kiarah Ruiters', age: 26 },
-      ],
-      upcoming: [
-        { id: 3, name: 'Leigh Kia Taote', date: '32 years old · Soon' },
-        { id: 4, name: 'Azania Wa Mokgatlho', date: '3 January' },
-        { id: 5, name: 'Tiffany Grace', date: '4 January' },
-      ],
-    },
-    groups: [
-      {
-        id: 1,
-        name: 'YOU Forex traders.',
-        privacy: 'Public group',
-        members: '594K members',
-        new_posts: '25+ new posts',
-        joined: true,
-        cover_text: 'GLOBAL FOREX COMMUNITY · Zhigolds.com · exness IB',
-        posts: [
-          { id: 901, author: 'Mohammad Ali', feeling: 'sad', time: '10h', content: 'Market check-in for today.', reactions: 14, comments: [] },
-        ],
-      },
-      { id: 2, name: '.Net Core Developer | ASP.NET MVC...', privacy: 'Public group', members: '82K members', new_posts: '25+ new posts', joined: true, cover_text: 'ASP.NET Community', posts: [] },
-      { id: 3, name: 'Forex Trading For Beginners Traders', privacy: 'Public group', members: '110K members', new_posts: '25+ new posts', joined: true, cover_text: 'Beginners Desk', posts: [] },
-      { id: 4, name: 'Forex trader for beginners', privacy: 'Public group', members: '45K members', new_posts: '6 new posts', joined: true, cover_text: 'Starter Notes', posts: [] },
-      { id: 5, name: 'Forex Trading Guru', privacy: 'Public group', members: '67K members', new_posts: '7 new posts', joined: true, cover_text: 'Price Action', posts: [] },
-      { id: 6, name: 'FOREX TRADING FOR BEGINNERS', privacy: 'Public group', members: '130K members', new_posts: '25+ new posts', joined: true, cover_text: 'Community Signals', posts: [] },
-      { id: 7, name: 'Forex & Binary Traders Community', privacy: 'Public group', members: '58K members', new_posts: '12 new posts', joined: true, cover_text: 'Traders Room', posts: [] },
-      { id: 8, name: 'Kasi Small Business Ideas', privacy: 'Public group', members: '190K members', new_posts: '25+ new posts', joined: true, cover_text: 'Local Enterprise', posts: [] },
-      {
-        id: 9,
-        name: 'Candidate Attorneys',
-        privacy: 'Public group',
-        members: '54K members',
-        new_posts: '25+ new posts',
-        joined: true,
-        cover_text: 'LLB & Articles',
-        posts: [
-          {
-            id: 902,
-            author: 'Malai Angelina',
-            feeling: '',
-            time: '26m',
-            content: 'My name is Malai Angelina Malema, 28 years old based in polokwane. I hold higher certification in law and I am currently busy with my LLB.',
-            reactions: 90,
-            comments: [],
-          },
-        ],
-      },
-    ],
-    stories: [
-      { id: 1, author: 'Siyamkele Kaulela', badge: 1, caption: 'Story' },
-      { id: 2, author: 'Brenda Mthethwa', badge: 1, caption: 'LA KA DLA NEWS' },
-      { id: 3, author: 'Dera Space', badge: 6, caption: 'Feature' },
-    ],
-    posts: [
-      {
-        id: 1,
-        author: 'Tebogo Kaulela',
-        source: 'friends',
-        verified: false,
-        pinned: true,
-        time: '3d',
-        content: 'Pinned post — L3 Markets: We hereby invite traders to trade with us through a Deriv-powered trading platform. Follow the link below if you are interested.',
-        feeling: '',
-        media_url: '',
-        media_type: '',
-        reactions: 97,
-        comments: [],
-        shares: 8,
-        favourite: true,
-        saved: false,
-      },
-      {
-        id: 2,
-        author: 'SABC News',
-        source: 'pages',
-        verified: true,
-        pinned: false,
-        time: '18h',
-        content: 'WORLD — Trump saw Israeli intelligence suggesting Cuba threat.',
-        feeling: '',
-        media_url: '',
-        media_type: '',
-        reactions: 412,
-        comments: [],
-        shares: 55,
-        favourite: false,
-        saved: false,
-      },
-      {
-        id: 3,
-        author: 'Tsence',
-        source: 'groups',
-        verified: false,
-        pinned: false,
-        time: '10m',
-        content: 'HAPPY NEW YEAR 2027 FROM TSENCE! A new year brings new hopes, fresh opportunities, and endless possibilities.',
-        feeling: '',
-        media_url: '',
-        media_type: '',
-        reactions: 29,
-        comments: [],
-        shares: 3,
-        favourite: true,
-        saved: false,
-      },
-    ],
-    reels: [
-      { id: 1, creator: 'The Path to Awakening', caption: 'And what they say stays inside', likes: 53920, comments: 675, shares: 5300, liked: false, following: false },
-    ],
-    notes: [
-      { id: 1, name: 'Your note', text: 'Share a note...' },
-      { id: 2, name: 'Tshepo', text: 'Active' },
-      { id: 3, name: 'Thabang', text: 'On the road' },
-      { id: 4, name: 'Mxolisi', text: 'Kimberley' },
-      { id: 5, name: 'Cedric', text: 'Busy' },
-    ],
-    inbox: [
-      { peer_id: 2, name: 'Cashmere Norvaland', online: true, unread: 0, preview: '👍', attachment: false },
-      { peer_id: 21, name: 'Mendi Cycles', online: false, unread: 0, preview: 'You sent an attachment.', attachment: true },
-      { peer_id: 22, name: 'Absa South Africa', online: false, unread: 0, preview: '🙏', attachment: false },
-      { peer_id: 3, name: 'Meta AI', online: true, unread: 0, preview: "That's a grown man decision, my guy. And I resp...", attachment: false },
-      { peer_id: 23, name: 'Telkom', online: false, unread: 0, preview: 'Telkom sent an attachment.', attachment: true },
-      { peer_id: 24, name: 'Eskom Hld SOC Ltd', online: false, unread: 0, preview: 'You: Hi id like to sell your entire products su...', attachment: false },
-      { peer_id: 25, name: 'Cell C', online: false, unread: 0, preview: "You're most welcom...", attachment: false },
-      { peer_id: 26, name: 'Smartcall', online: false, unread: 0, preview: 'You: Good da...', attachment: false },
-      { peer_id: 27, name: 'Vodacom', online: false, unread: 0, preview: 'Dear Tebogo Kaulela,...', attachment: false },
-    ],
-    messages: {
-      2: [
-        { id: 1, fromMe: true, body: "It means I'm done just adding the other js files and will request that you make a 15% payment before I send the full work with its source code", time: 'Mon', replyTo: null, reaction: '' },
-        { id: 2, fromMe: false, body: 'Message me whatsapp', time: 'Mon', replyTo: null, reaction: '👍' },
-        { id: 3, fromMe: true, body: "I've been trying to send you messages but you haven't opened them", time: 'Tue 00:53', replyTo: null, reaction: '' },
-        { id: 4, fromMe: false, body: 'Wait lemme answer', time: 'Tue 00:54', replyTo: "I've been trying to send you messages but you haven't opened them", reaction: '' },
-        { id: 5, fromMe: true, body: 'Sure', time: 'Tue 00:55', replyTo: null, reaction: '' },
-        { id: 6, fromMe: true, body: 'Ola, when are you making the payment?', time: 'Tue 18:47', replyTo: null, reaction: '' },
-        { id: 7, fromMe: false, body: '👍', time: 'Tue 21:35', replyTo: null, reaction: '' },
-      ],
-    },
-    notifications: [
-      { id: 1, section: 'Today', text: 'You followed Telkom RICA Agents. See what fans are sharing in their community space.', time: '13h', read: false, requestId: null },
-      { id: 2, section: 'Today', text: 'You followed Vuyo Vincent Dlamini. See what fans are sharing in their community space.', time: '13h', read: false, requestId: null },
-      { id: 3, section: 'Earlier', text: 'Wjkdif Akhter sent you a friend request.', time: 'Yesterday at 03:52', read: false, requestId: 1 },
-      { id: 4, section: 'Earlier', text: 'You followed Modern Home... See what fans are sharing in their community space.', time: '1d', read: false, requestId: null },
-      { id: 5, section: 'Earlier', text: 'You followed Lulengt One-Stop... See what fans are sharing in their community space.', time: '1d', read: false, requestId: null },
-    ],
-    listings: [
-      { id: 1, title: 'Shanty', category: 'Home', price_zar: 1200, old_price_zar: null, location: 'Kimberley', radius_km: 65, availability: 'single', delivery: false, ai_label: false, media_url: '' },
-      { id: 2, title: 'VW Citi Golf', category: 'Vehicles', price_zar: 6500, old_price_zar: 7500, location: 'Kimberley', radius_km: 65, availability: 'single', delivery: true, ai_label: false, media_url: '' },
-      { id: 3, title: 'Orthopaedic Mattress', category: 'Home', price_zar: 2400, old_price_zar: null, location: 'Kimberley', radius_km: 65, availability: 'single', delivery: false, ai_label: false, media_url: '' },
-      { id: 4, title: 'Zinc Room Structure', category: 'Home', price_zar: 3800, old_price_zar: null, location: 'Kimberley', radius_km: 65, availability: 'single', delivery: true, ai_label: false, media_url: '' },
-    ],
-    savedItems: [
-      { id: 1, kind: 'Post', collection: 'Civic', title: 'Dikgatlong Local Municipality...', meta: 'Post · Lefa Leeuw' },
-      { id: 2, kind: 'Post', collection: 'General', title: 'Grab them in the comment s...', meta: 'Post · 1 photo · Esther Chukwu' },
-      { id: 3, kind: 'Post', collection: 'General', title: 'Hello everyone. Took a mom...', meta: 'Post · Naledi Chirwa' },
-      { id: 4, kind: 'Post', collection: 'Logistics', title: '34 tons Sidetippers needed...', meta: 'Post · Williams Johnson' },
-      { id: 5, kind: 'Reels', collection: 'General', title: 'This woman packed four yea...', meta: 'Reels · Ebenezer Agbey Quist' },
-      { id: 6, kind: 'Post', collection: 'Opportunities', title: 'NC Compliance Solutions...', meta: 'Post · 1 photo · NC Compliance Solutions' },
-    ],
-    events: [
-      { id: 1, title: 'BOONTJIESKRAAL FARM', date: 'Friday, 01 January 2027 · Gates open: 08:00 - 22:00', location: 'Boontjieskraal Farm', interested: 42, going: false },
-      { id: 2, title: 'Family Picnic Day', date: 'Tomorrow at 08:00 · Shared to WARD 30', location: 'Boontjieskraal Incubation', interested: 93, going: false },
-    ],
-    ads: [],
-    orders: [],
-    reports: [],
-    supportInbox: [
-      { id: 1, title: 'Account & Community Check', status: 'Resolved', note: 'No active restrictions on Twikky.' },
-    ],
-    settings: {
-      theme: 'light', // 'light' (Facebook blue/white) | 'dark' (Black & Yellow)
-      language: 'English',
-      dataSaver: false,
-      earlyAccess: false,
-    },
-    calls: [],
-  };
+const onlineUsers = new Map(); // userId -> Set(socketId)
+
+function signToken(user) {
+  return jwt.sign(
+    { id: user.id, email: user.email, name: user.name },
+    JWT_SECRET,
+    { expiresIn: JWT_EXPIRES_IN }
+  );
 }
 
-let db = fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) : seedDb();
-function saveDb() { fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2)); }
-function nextId() { db.seq += 1; return db.seq; }
+function getTokenFromRequest(req) {
+  if (req.cookies && req.cookies.twikky_token) return req.cookies.twikky_token;
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) return auth.slice(7);
+  return null;
+}
 
-function auth(req, res, next) {
-  const hdr = req.headers.authorization || '';
-  const token = hdr.startsWith('Bearer ') ? hdr.slice(7) : null;
-  if (!token) return res.status(401).json({ error: 'Unauthorized' });
+function setAuthCookie(res, token) {
+  res.cookie('twikky_token', token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  });
+}
+
+async function requireAuth(req, res, next) {
   try {
-    req.user = jwt.verify(token, JWT_SECRET);
+    const token = getTokenFromRequest(req);
+    if (!token) return res.status(401).json({ error: 'Authentication required' });
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const [rows] = await pool.query(
+      'SELECT id, name, email, bio, theme, active_page_id FROM users WHERE id = ? LIMIT 1',
+      [decoded.id]
+    );
+    if (!rows.length) return res.status(401).json({ error: 'Account not found' });
+    req.user = rows[0];
     next();
-  } catch {
-    res.status(401).json({ error: 'Invalid or expired token' });
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid or expired session' });
   }
 }
 
-function getCurrentUser(req) {
-  return db.users.find((u) => u.id === req.user.id) || db.users[0];
+// Initialize TiDB / MySQL schema (no demo accounts or seed data)
+async function initDatabase() {
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS users (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      name VARCHAR(150) NOT NULL,
+      email VARCHAR(190) NOT NULL UNIQUE,
+      password_hash VARCHAR(255) NOT NULL,
+      bio TEXT,
+      theme VARCHAR(20) DEFAULT 'light',
+      active_page_id BIGINT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS pages (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      owner_id BIGINT NOT NULL,
+      name VARCHAR(150) NOT NULL,
+      category VARCHAR(100),
+      description TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS page_followers (
+      page_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      PRIMARY KEY (page_id, user_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS groups_tbl (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      name VARCHAR(150) NOT NULL,
+      description TEXT,
+      created_by BIGINT NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS group_members (
+      group_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      role ENUM('admin','moderator','member') DEFAULT 'member',
+      joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (group_id, user_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS posts (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      author_id BIGINT NOT NULL,
+      page_id BIGINT NULL,
+      group_id BIGINT NULL,
+      shared_post_id BIGINT NULL,
+      text TEXT,
+      media_url LONGTEXT,
+      media_type VARCHAR(30),
+      feeling VARCHAR(50),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS post_reactions (
+      post_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      emoji VARCHAR(20) NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (post_id, user_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS comments (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      post_id BIGINT NOT NULL,
+      parent_id BIGINT NULL,
+      author_id BIGINT NOT NULL,
+      text TEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS comment_reactions (
+      comment_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      emoji VARCHAR(20) NOT NULL,
+      PRIMARY KEY (comment_id, user_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS saved_posts (
+      user_id BIGINT NOT NULL,
+      post_id BIGINT NOT NULL,
+      PRIMARY KEY (user_id, post_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS stories (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      author_id BIGINT NOT NULL,
+      caption TEXT,
+      media_url LONGTEXT,
+      media_type VARCHAR(30),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS story_views (
+      story_id BIGINT NOT NULL,
+      viewer_id BIGINT NOT NULL,
+      viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (story_id, viewer_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS friend_requests (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      sender_id BIGINT NOT NULL,
+      receiver_id BIGINT NOT NULL,
+      status ENUM('pending','accepted','declined') DEFAULT 'pending',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS messages (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      sender_id BIGINT NOT NULL,
+      receiver_id BIGINT NOT NULL,
+      text TEXT,
+      media_url LONGTEXT,
+      media_type ENUM('text','image','video','voice','video_note') DEFAULT 'text',
+      reaction VARCHAR(20) NULL,
+      is_read BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS marketplace_items (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      seller_id BIGINT NOT NULL,
+      title VARCHAR(180) NOT NULL,
+      price VARCHAR(60) NOT NULL,
+      category VARCHAR(80),
+      location VARCHAR(150),
+      description TEXT,
+      media_url LONGTEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS notifications (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      user_id BIGINT NOT NULL,
+      text TEXT NOT NULL,
+      is_read BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`
+  ];
+
+  for (const sql of statements) {
+    await pool.query(sql);
+  }
 }
 
-function signUpHandler(req, res) {
-  const firstName = String(req.body.firstName || req.body.first_name || '').trim();
-  const lastName = String(req.body.lastName || req.body.last_name || '').trim();
-  const email = String(req.body.email || '').trim().toLowerCase();
-  const password = String(req.body.password || '');
-  const location = String(req.body.location || 'Kimberley').trim();
-
-  if (!email || !password || password.length < 6) {
-    return res.status(400).json({ error: 'Email and password (at least 6 characters) are required.' });
+// Health check
+app.get('/api/health', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
   }
-  if (db.users.some((u) => u.email.toLowerCase() === email)) {
-    return res.status(409).json({ error: 'An account with this email already exists.' });
+});
+
+// ======================== AUTH ROUTES ========================
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const name = String(req.body.name || '').trim();
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    if (!name || !email || !password) {
+      return res.status(400).json({ error: 'Name, email, and password are required' });
+    }
+    const [existing] = await pool.query('SELECT id FROM users WHERE email = ? LIMIT 1', [email]);
+    if (existing.length) {
+      return res.status(409).json({ error: 'An account with this email already exists' });
+    }
+    const passwordHash = await bcrypt.hash(password, 10);
+    const [result] = await pool.query(
+      'INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)',
+      [name, email, passwordHash]
+    );
+    const user = { id: result.insertId, name, email, bio: '', theme: 'light', active_page_id: null };
+    const token = signToken(user);
+    setAuthCookie(res, token);
+    res.status(201).json({ user, token });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
+});
 
-  const user = {
-    id: nextId(),
-    first_name: firstName || 'Twikky',
-    last_name: lastName || 'User',
-    email,
-    password_hash: bcrypt.hashSync(password, 10),
-    location: location || 'Kimberley',
-    bio: 'Twikky Member',
-    verified: false,
-    online: true,
-  };
-  db.users.push(user);
-  saveDb();
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required' });
+    }
+    const [rows] = await pool.query(
+      'SELECT id, name, email, password_hash, bio, theme, active_page_id FROM users WHERE email = ? LIMIT 1',
+      [email]
+    );
+    if (!rows.length) return res.status(401).json({ error: 'Invalid credentials' });
+    const match = await bcrypt.compare(password, rows[0].password_hash);
+    if (!match) return res.status(401).json({ error: 'Invalid credentials' });
 
-  const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '7d' });
-  res.status(201).json({
-    token,
-    user: { id: user.id, first_name: user.first_name, last_name: user.last_name, email: user.email, location: user.location, bio: user.bio },
+    const user = {
+      id: rows[0].id,
+      name: rows[0].name,
+      email: rows[0].email,
+      bio: rows[0].bio,
+      theme: rows[0].theme,
+      active_page_id: rows[0].active_page_id
+    };
+    const token = signToken(user);
+    setAuthCookie(res, token);
+    res.json({ user, token });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.clearCookie('twikky_token', {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax'
+  });
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  res.json({ user: req.user });
+});
+
+app.patch('/api/preferences', requireAuth, async (req, res) => {
+  try {
+    const theme = req.body.theme === 'dark' ? 'dark' : 'light';
+    await pool.query('UPDATE users SET theme = ? WHERE id = ?', [theme, req.user.id]);
+    res.json({ ok: true, theme });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Switch between personal profile and a page created by the user
+app.post('/api/profile/switch', requireAuth, async (req, res) => {
+  try {
+    const pageId = req.body.pageId || null;
+    if (pageId) {
+      const [pages] = await pool.query(
+        'SELECT id FROM pages WHERE id = ? AND owner_id = ? LIMIT 1',
+        [pageId, req.user.id]
+      );
+      if (!pages.length) return res.status(403).json({ error: 'Not authorized for this page' });
+    }
+    await pool.query('UPDATE users SET active_page_id = ? WHERE id = ?', [pageId, req.user.id]);
+    res.json({ ok: true, active_page_id: pageId });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== POSTS, COMMENTS, REACTIONS, SHARING ========================
+async function hydratePosts(postRows, currentUserId) {
+  if (!postRows.length) return [];
+  const ids = postRows.map(p => p.id);
+
+  const [reactionRows] = await pool.query(
+    'SELECT post_id, user_id, emoji FROM post_reactions WHERE post_id IN (?)',
+    [ids]
+  );
+  const [commentRows] = await pool.query(
+    `SELECT c.id, c.post_id, c.parent_id, c.author_id, c.text, c.created_at, u.name AS author
+     FROM comments c
+     JOIN users u ON u.id = c.author_id
+     WHERE c.post_id IN (?)
+     ORDER BY c.created_at ASC`,
+    [ids]
+  );
+  const [savedRows] = await pool.query(
+    'SELECT post_id FROM saved_posts WHERE user_id = ? AND post_id IN (?)',
+    [currentUserId, ids]
+  );
+
+  const savedSet = new Set(savedRows.map(r => r.post_id));
+
+  return postRows.map(p => {
+    const reactions = {};
+    let myReaction = null;
+    for (const r of reactionRows) {
+      if (r.post_id === p.id) {
+        reactions[r.emoji] = (reactions[r.emoji] || 0) + 1;
+        if (r.user_id === currentUserId) myReaction = r.emoji;
+      }
+    }
+    const comments = commentRows.filter(c => c.post_id === p.id);
+    return {
+      ...p,
+      reactions,
+      myReaction,
+      comments,
+      saved: savedSet.has(p.id)
+    };
   });
 }
 
-function signInHandler(req, res) {
-  const email = String(req.body.email || '').trim().toLowerCase();
-  const password = String(req.body.password || '');
-  const user = db.users.find((u) => u.email.toLowerCase() === email);
-  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    return res.status(401).json({ error: 'Invalid email or password.' });
+app.get('/api/posts', requireAuth, async (req, res) => {
+  try {
+    const { groupId, pageId, userId } = req.query;
+    const params = [];
+    let where = 'WHERE 1=1';
+    if (groupId) { where += ' AND p.group_id = ?'; params.push(groupId); }
+    if (pageId) { where += ' AND p.page_id = ?'; params.push(pageId); }
+    if (userId) { where += ' AND p.author_id = ?'; params.push(userId); }
+
+    const [rows] = await pool.query(
+      `SELECT p.*, u.name AS author
+       FROM posts p
+       JOIN users u ON u.id = p.author_id
+       ${where}
+       ORDER BY p.created_at DESC
+       LIMIT 100`,
+      params
+    );
+    const items = await hydratePosts(rows, req.user.id);
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-  user.online = true;
-  saveDb();
-  const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '7d' });
-  res.json({
-    token,
-    user: { id: user.id, first_name: user.first_name, last_name: user.last_name, email: user.email, location: user.location, bio: user.bio },
-  });
-}
-
-// Auth routes
-app.post('/api/auth/signup', signUpHandler);
-app.post('/api/auth/register', signUpHandler);
-app.post('/api/auth/signin', signInHandler);
-app.post('/api/auth/login', signInHandler);
-app.get('/api/auth/me', auth, (req, res) => {
-  const u = getCurrentUser(req);
-  res.json({ id: u.id, first_name: u.first_name, last_name: u.last_name, email: u.email, location: u.location, bio: u.bio });
-});
-app.post('/api/auth/switch', auth, (req, res) => {
-  const target = db.users.find((u) => u.id === Number(req.body.userId)) || db.users[0];
-  const token = jwt.sign({ id: target.id }, JWT_SECRET, { expiresIn: '7d' });
-  res.json({ token, user: { id: target.id, first_name: target.first_name, last_name: target.last_name, email: target.email, location: target.location, bio: target.bio } });
-});
-app.post('/api/auth/logout', auth, (req, res) => {
-  const u = getCurrentUser(req);
-  if (u) { u.online = false; saveDb(); }
-  res.json({ ok: true });
 });
 
-// Upload & Bootstrap
-app.post('/api/upload', auth, upload.single('file'), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'Missing file' });
-  const mime = req.file.mimetype || '';
-  res.json({ url: `/uploads/${req.file.filename}`, mediaType: mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : 'image' });
-});
-
-app.get('/api/bootstrap', auth, (req, res) => {
-  const me = getCurrentUser(req);
-  res.json({
-    brand: 'Twikky',
-    me: { id: me.id, first_name: me.first_name, last_name: me.last_name, email: me.email, location: me.location, bio: me.bio },
-    accounts: db.users.map((u) => ({ id: u.id, name: `${u.first_name} ${u.last_name}`, email: u.email })),
-    stories: db.stories,
-    posts: db.posts,
-    reels: db.reels,
-    friendRequests: db.friendRequests.filter((r) => r.status === 'pending'),
-    friends: db.friends,
-    suggestions: db.suggestions,
-    invites: db.invites,
-    birthdays: db.birthdays,
-    groups: db.groups,
-    notes: db.notes,
-    inbox: db.inbox,
-    notifications: db.notifications,
-    listings: db.listings,
-    savedItems: db.savedItems,
-    events: db.events,
-    ads: db.ads,
-    orders: db.orders,
-    reports: db.reports,
-    supportInbox: db.supportInbox,
-    settings: db.settings,
-    calls: db.calls,
-  });
-});
-
-// Search
-app.get('/api/search', auth, (req, res) => {
-  const q = String(req.query.q || '').toLowerCase();
-  res.json({
-    posts: db.posts.filter((p) => p.content.toLowerCase().includes(q) || p.author.toLowerCase().includes(q)),
-    groups: db.groups.filter((g) => g.name.toLowerCase().includes(q)),
-    listings: db.listings.filter((m) => m.title.toLowerCase().includes(q) || m.location.toLowerCase().includes(q)),
-    friends: db.friends.filter((f) => f.name.toLowerCase().includes(q)),
-  });
-});
-
-// Feed & Posts
-app.get('/api/feed', auth, (req, res) => {
-  const filter = req.query.filter || 'all';
-  if (filter === 'favourites') return res.json(db.posts.filter((p) => p.favourite));
-  if (filter === 'all') return res.json(db.posts);
-  res.json(db.posts.filter((p) => p.source === filter));
-});
-app.post('/api/posts', auth, (req, res) => {
-  const me = getCurrentUser(req);
-  const p = {
-    id: nextId(),
-    author: `${me.first_name} ${me.last_name}`,
-    source: req.body.source || 'friends',
-    verified: Boolean(me.verified),
-    pinned: false,
-    time: 'Just now',
-    content: req.body.content || '',
-    feeling: req.body.feeling || '',
-    media_url: req.body.mediaUrl || '',
-    media_type: req.body.mediaType || '',
-    reactions: 0,
-    comments: [],
-    shares: 0,
-    favourite: Boolean(req.body.favourite),
-    saved: false,
-  };
-  db.posts.unshift(p);
-  saveDb();
-  res.status(201).json(p);
-});
-app.post('/api/posts/:id/react', auth, (req, res) => {
-  const p = db.posts.find((x) => x.id === Number(req.params.id));
-  if (!p) return res.status(404).json({ error: 'Post not found' });
-  p.reactions += 1;
-  saveDb();
-  res.json(p);
-});
-app.post('/api/posts/:id/comment', auth, (req, res) => {
-  const me = getCurrentUser(req);
-  const p = db.posts.find((x) => x.id === Number(req.params.id));
-  if (!p) return res.status(404).json({ error: 'Post not found' });
-  p.comments.push({ id: nextId(), author: `${me.first_name} ${me.last_name}`, text: req.body.text || '' });
-  saveDb();
-  res.json(p);
-});
-app.post('/api/posts/:id/share', auth, (req, res) => {
-  const p = db.posts.find((x) => x.id === Number(req.params.id));
-  if (!p) return res.status(404).json({ error: 'Post not found' });
-  p.shares += 1;
-  saveDb();
-  res.json(p);
-});
-app.patch('/api/posts/:id/pin', auth, (req, res) => {
-  const p = db.posts.find((x) => x.id === Number(req.params.id));
-  if (!p) return res.status(404).json({ error: 'Post not found' });
-  p.pinned = Boolean(req.body.pinned);
-  saveDb();
-  res.json(p);
-});
-app.post('/api/posts/:id/save', auth, (req, res) => {
-  const p = db.posts.find((x) => x.id === Number(req.params.id));
-  if (!p) return res.status(404).json({ error: 'Post not found' });
-  p.saved = true;
-  db.savedItems.unshift({ id: nextId(), kind: 'Post', collection: req.body.collection || 'General', title: (p.content || 'Saved post').slice(0, 44), meta: `Post · ${p.author}` });
-  saveDb();
-  res.json({ ok: true, savedItems: db.savedItems });
-});
-
-// Stories
-app.get('/api/stories', auth, (_, res) => res.json(db.stories));
-app.post('/api/stories', auth, (req, res) => {
-  const me = getCurrentUser(req);
-  const s = { id: nextId(), author: `${me.first_name} ${me.last_name}`, badge: 1, caption: req.body.caption || 'Story' };
-  db.stories.unshift(s);
-  saveDb();
-  res.status(201).json(s);
-});
-
-// Friends & Birthdays
-app.get('/api/friends', auth, (_, res) => res.json({ requests: db.friendRequests.filter((r) => r.status === 'pending'), friends: db.friends }));
-app.get('/api/friends/suggestions', auth, (_, res) => res.json(db.suggestions));
-app.patch('/api/friends/requests/:id', auth, (req, res) => {
-  const r = db.friendRequests.find((x) => x.id === Number(req.params.id));
-  if (!r) return res.status(404).json({ error: 'Request not found' });
-  r.status = req.body.action === 'confirm' ? 'accepted' : 'deleted';
-  if (r.status === 'accepted') db.friends.unshift({ id: nextId(), name: r.name, online: true });
-  saveDb();
-  res.json(r);
-});
-app.post('/api/friends/invite', auth, (req, res) => {
-  const inv = { id: nextId(), target: req.body.target || 'Friend', time: 'Just now' };
-  db.invites.unshift(inv);
-  saveDb();
-  res.status(201).json(inv);
-});
-app.get('/api/birthdays', auth, (_, res) => res.json(db.birthdays));
-app.post('/api/birthdays/wish', auth, (req, res) => {
-  const peerId = 2;
-  db.messages[peerId] = db.messages[peerId] || [];
-  db.messages[peerId].push({ id: nextId(), fromMe: true, body: `Happy birthday, ${req.body.name}!`, time: 'Now', replyTo: null, reaction: '' });
-  saveDb();
-  res.json({ ok: true });
-});
-
-// Groups
-app.get('/api/groups', auth, (_, res) => res.json(db.groups));
-app.get('/api/groups/:id', auth, (req, res) => {
-  const g = db.groups.find((x) => x.id === Number(req.params.id));
-  if (!g) return res.status(404).json({ error: 'Group not found' });
-  res.json(g);
-});
-app.post('/api/groups', auth, (req, res) => {
-  const g = {
-    id: nextId(),
-    name: req.body.name || 'New Group',
-    privacy: req.body.privacy || 'Public group',
-    members: '1 member',
-    new_posts: '0 new posts',
-    joined: true,
-    cover_text: req.body.description || 'Twikky Community',
-    posts: [],
-  };
-  db.groups.unshift(g);
-  saveDb();
-  res.status(201).json(g);
-});
-app.post('/api/groups/:id/invite', auth, (req, res) => {
-  const g = db.groups.find((x) => x.id === Number(req.params.id));
-  if (!g) return res.status(404).json({ error: 'Group not found' });
-  db.invites.unshift({ id: nextId(), groupId: g.id, target: req.body.target || 'Member', time: 'Just now' });
-  saveDb();
-  res.json({ ok: true });
-});
-app.post('/api/groups/:id/posts', auth, (req, res) => {
-  const me = getCurrentUser(req);
-  const g = db.groups.find((x) => x.id === Number(req.params.id));
-  if (!g) return res.status(404).json({ error: 'Group not found' });
-  g.posts.unshift({ id: nextId(), author: `${me.first_name} ${me.last_name}`, feeling: req.body.feeling || '', time: 'Just now', content: req.body.content || '', reactions: 0, comments: [] });
-  saveDb();
-  res.status(201).json(g);
-});
-
-// Messages, Notes & Calls
-app.get('/api/messages/inbox', auth, (_, res) => res.json(db.inbox));
-app.get('/api/notes', auth, (_, res) => res.json(db.notes));
-app.post('/api/notes', auth, (req, res) => {
-  db.notes[0].text = req.body.text || 'Share a note...';
-  saveDb();
-  res.json(db.notes[0]);
-});
-app.get('/api/messages/:peerId', auth, (req, res) => {
-  const pid = Number(req.params.peerId);
-  const t = db.inbox.find((x) => x.peer_id === pid);
-  if (t) t.unread = 0;
-  saveDb();
-  res.json(db.messages[pid] || []);
-});
-app.patch('/api/messages/:peerId/read', auth, (req, res) => {
-  const pid = Number(req.params.peerId);
-  const t = db.inbox.find((x) => x.peer_id === pid);
-  if (t) t.unread = 0;
-  saveDb();
-  res.json({ ok: true });
-});
-app.post('/api/messages/:peerId', auth, (req, res) => {
-  const pid = Number(req.params.peerId);
-  db.messages[pid] = db.messages[pid] || [];
-  const msg = { id: nextId(), fromMe: true, body: req.body.body || '', time: 'Now', replyTo: req.body.replyTo || null, reaction: '' };
-  db.messages[pid].push(msg);
-  const t = db.inbox.find((x) => x.peer_id === pid);
-  if (t) t.preview = `You: ${msg.body}`;
-  if (pid === 3) {
-    const aiReply = { id: nextId(), fromMe: false, body: `Meta AI: ${msg.body || 'How can I help?'}`, time: 'Now', replyTo: msg.body, reaction: '' };
-    db.messages[pid].push(aiReply);
-    if (t) t.preview = aiReply.body;
+app.post('/api/posts', requireAuth, async (req, res) => {
+  try {
+    const { text = '', mediaUrl = '', mediaType = null, feeling = '', groupId = null, pageId = null } = req.body;
+    const [result] = await pool.query(
+      `INSERT INTO posts (author_id, page_id, group_id, text, media_url, media_type, feeling)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [req.user.id, pageId || req.user.active_page_id || null, groupId, text, mediaUrl || null, mediaType, feeling]
+    );
+    const [rows] = await pool.query(
+      `SELECT p.*, u.name AS author FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id = ?`,
+      [result.insertId]
+    );
+    const [post] = await hydratePosts(rows, req.user.id);
+    res.status(201).json(post);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-  saveDb();
-  res.status(201).json(msg);
-});
-app.post('/api/calls', auth, (req, res) => {
-  const c = { id: nextId(), peer: req.body.peer, type: req.body.type, time: new Date().toLocaleTimeString() };
-  db.calls.unshift(c);
-  saveDb();
-  res.status(201).json(c);
 });
 
-// Reels
-app.get('/api/reels', auth, (_, res) => res.json(db.reels));
-app.post('/api/reels/:id/like', auth, (req, res) => {
-  const r = db.reels.find((x) => x.id === Number(req.params.id));
-  if (!r) return res.status(404).json({ error: 'Reel not found' });
-  r.liked = !r.liked;
-  r.likes += r.liked ? 1 : -1;
-  saveDb();
-  res.json(r);
-});
-app.post('/api/reels/:id/follow', auth, (req, res) => {
-  const r = db.reels.find((x) => x.id === Number(req.params.id));
-  if (!r) return res.status(404).json({ error: 'Reel not found' });
-  r.following = !r.following;
-  saveDb();
-  res.json(r);
-});
-app.post('/api/reels/:id/comment', auth, (req, res) => {
-  const r = db.reels.find((x) => x.id === Number(req.params.id));
-  if (!r) return res.status(404).json({ error: 'Reel not found' });
-  r.comments += 1;
-  saveDb();
-  res.json(r);
-});
-app.post('/api/reels/:id/share', auth, (req, res) => {
-  const r = db.reels.find((x) => x.id === Number(req.params.id));
-  if (!r) return res.status(404).json({ error: 'Reel not found' });
-  r.shares += 1;
-  saveDb();
-  res.json(r);
+app.post('/api/posts/:id/reactions', requireAuth, async (req, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const emoji = String(req.body.emoji || '👍');
+    const [existing] = await pool.query(
+      'SELECT emoji FROM post_reactions WHERE post_id = ? AND user_id = ?',
+      [postId, req.user.id]
+    );
+    if (existing.length && existing[0].emoji === emoji && req.body.toggleSame) {
+      await pool.query('DELETE FROM post_reactions WHERE post_id = ? AND user_id = ?', [postId, req.user.id]);
+    } else {
+      await pool.query(
+        'INSERT INTO post_reactions (post_id, user_id, emoji) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE emoji = VALUES(emoji)',
+        [postId, req.user.id, emoji]
+      );
+    }
+    const [rows] = await pool.query(
+      'SELECT p.*, u.name AS author FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id = ?',
+      [postId]
+    );
+    const [post] = await hydratePosts(rows, req.user.id);
+    res.json(post);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// Notifications
-app.get('/api/notifications', auth, (_, res) => res.json(db.notifications));
-app.post('/api/notifications/read-all', auth, (_, res) => {
-  db.notifications.forEach((n) => (n.read = true));
-  saveDb();
-  res.json({ ok: true });
-});
-app.post('/api/notifications/:id/read', auth, (req, res) => {
-  const n = db.notifications.find((x) => x.id === Number(req.params.id));
-  if (n) n.read = true;
-  saveDb();
-  res.json({ ok: true });
-});
-
-// Marketplace
-app.get('/api/marketplace/categories', auth, (_, res) => res.json(['Home', 'Vehicles', 'Electronics', 'Property', 'Services']));
-app.get('/api/marketplace', auth, (req, res) => {
-  const cat = req.query.category;
-  if (!cat || cat === 'all') return res.json(db.listings);
-  res.json(db.listings.filter((m) => m.category === cat));
-});
-app.post('/api/marketplace', auth, (req, res) => {
-  const item = {
-    id: nextId(),
-    title: req.body.title || 'Listing',
-    category: req.body.category || 'General',
-    price_zar: Number(req.body.price_zar || 0),
-    old_price_zar: req.body.old_price_zar ? Number(req.body.old_price_zar) : null,
-    location: req.body.location || 'Kimberley',
-    radius_km: 65,
-    availability: req.body.availability || 'single',
-    delivery: Boolean(req.body.delivery),
-    ai_label: Boolean(req.body.ai_label),
-    media_url: req.body.media_url || '',
-  };
-  db.listings.unshift(item);
-  saveDb();
-  res.status(201).json(item);
+app.post('/api/posts/:id/comments', requireAuth, async (req, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const text = String(req.body.text || '').trim();
+    const parentId = req.body.parentId || null;
+    if (!text) return res.status(400).json({ error: 'Comment text is required' });
+    await pool.query(
+      'INSERT INTO comments (post_id, parent_id, author_id, text) VALUES (?, ?, ?, ?)',
+      [postId, parentId, req.user.id, text]
+    );
+    const [rows] = await pool.query(
+      'SELECT p.*, u.name AS author FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id = ?',
+      [postId]
+    );
+    const [post] = await hydratePosts(rows, req.user.id);
+    res.json(post);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// Saved, Events, Ads, Orders, Help & Settings
-app.get('/api/saved', auth, (_, res) => res.json(db.savedItems));
-app.get('/api/events', auth, (_, res) => res.json(db.events));
-app.post('/api/events', auth, (req, res) => {
-  const ev = { id: nextId(), title: req.body.title || 'Event', date: req.body.date || 'Upcoming', location: req.body.location || 'Kimberley', interested: 1, going: true };
-  db.events.unshift(ev);
-  saveDb();
-  res.status(201).json(ev);
-});
-app.post('/api/events/:id/interested', auth, (req, res) => {
-  const ev = db.events.find((x) => x.id === Number(req.params.id));
-  if (!ev) return res.status(404).json({ error: 'Event not found' });
-  ev.interested += 1;
-  saveDb();
-  res.json(ev);
+app.post('/api/comments/:id/reactions', requireAuth, async (req, res) => {
+  try {
+    const commentId = Number(req.params.id);
+    const emoji = String(req.body.emoji || '👍');
+    await pool.query(
+      'INSERT INTO comment_reactions (comment_id, user_id, emoji) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE emoji = VALUES(emoji)',
+      [commentId, req.user.id, emoji]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-app.get('/api/ads', auth, (_, res) => res.json(db.ads));
-app.get('/api/ads/summary', auth, (_, res) => {
-  res.json({
-    range: 'Last 60 days',
-    reach: db.ads.reduce((a, b) => a + b.reach, 0),
-    engagement: db.ads.reduce((a, b) => a + b.engagement, 0),
-    clicks: db.ads.reduce((a, b) => a + b.clicks, 0),
+app.post('/api/posts/:id/share', requireAuth, async (req, res) => {
+  try {
+    const sharedPostId = Number(req.params.id);
+    const caption = String(req.body.caption || '').trim();
+    const groupId = req.body.groupId || null;
+    const [result] = await pool.query(
+      'INSERT INTO posts (author_id, group_id, shared_post_id, text) VALUES (?, ?, ?, ?)',
+      [req.user.id, groupId, sharedPostId, caption]
+    );
+    const [rows] = await pool.query(
+      'SELECT p.*, u.name AS author FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id = ?',
+      [result.insertId]
+    );
+    const [post] = await hydratePosts(rows, req.user.id);
+    res.status(201).json(post);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/posts/:id/save', requireAuth, async (req, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const [existing] = await pool.query(
+      'SELECT 1 FROM saved_posts WHERE user_id = ? AND post_id = ?',
+      [req.user.id, postId]
+    );
+    if (existing.length) {
+      await pool.query('DELETE FROM saved_posts WHERE user_id = ? AND post_id = ?', [req.user.id, postId]);
+    } else {
+      await pool.query('INSERT INTO saved_posts (user_id, post_id) VALUES (?, ?)', [req.user.id, postId]);
+    }
+    res.json({ saved: !existing.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== STORIES & VIEWERS ========================
+app.get('/api/stories', requireAuth, async (_req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT s.*, u.name AS author
+       FROM stories s
+       JOIN users u ON u.id = s.author_id
+       ORDER BY s.created_at DESC
+       LIMIT 50`
+    );
+    res.json({ items: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/stories', requireAuth, async (req, res) => {
+  try {
+    const { caption = '', mediaUrl = '', mediaType = 'image' } = req.body;
+    const [result] = await pool.query(
+      'INSERT INTO stories (author_id, caption, media_url, media_type) VALUES (?, ?, ?, ?)',
+      [req.user.id, caption, mediaUrl || null, mediaType]
+    );
+    res.status(201).json({ id: result.insertId, author: req.user.name, caption, mediaUrl, mediaType });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/stories/:id/view', requireAuth, async (req, res) => {
+  try {
+    await pool.query(
+      'INSERT IGNORE INTO story_views (story_id, viewer_id) VALUES (?, ?)',
+      [Number(req.params.id), req.user.id]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/stories/:id/viewers', requireAuth, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT u.id, u.name, sv.viewed_at
+       FROM story_views sv
+       JOIN users u ON u.id = sv.viewer_id
+       WHERE sv.story_id = ?
+       ORDER BY sv.viewed_at DESC`,
+      [Number(req.params.id)]
+    );
+    res.json({ viewers: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== GROUPS ========================
+app.get('/api/groups', requireAuth, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT g.*, gm.role
+       FROM groups_tbl g
+       JOIN group_members gm ON gm.group_id = g.id
+       WHERE gm.user_id = ?
+       ORDER BY g.created_at DESC`,
+      [req.user.id]
+    );
+    res.json({ items: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/groups', requireAuth, async (req, res) => {
+  try {
+    const { name, description = '' } = req.body;
+    if (!name) return res.status(400).json({ error: 'Group name is required' });
+    const [result] = await pool.query(
+      'INSERT INTO groups_tbl (name, description, created_by) VALUES (?, ?, ?)',
+      [name, description, req.user.id]
+    );
+    await pool.query(
+      'INSERT INTO group_members (group_id, user_id, role) VALUES (?, ?, "admin")',
+      [result.insertId, req.user.id]
+    );
+    res.status(201).json({ id: result.insertId, name, description, role: 'admin' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/groups/:id/members', requireAuth, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT u.id, u.name, gm.role, gm.joined_at
+       FROM group_members gm
+       JOIN users u ON u.id = gm.user_id
+       WHERE gm.group_id = ?
+       ORDER BY FIELD(gm.role, 'admin', 'moderator', 'member'), u.name ASC`,
+      [Number(req.params.id)]
+    );
+    res.json({ members: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== PAGES ========================
+app.get('/api/pages', requireAuth, async (req, res) => {
+  try {
+    const [created] = await pool.query('SELECT * FROM pages WHERE owner_id = ?', [req.user.id]);
+    const [following] = await pool.query(
+      `SELECT p.* FROM pages p
+       JOIN page_followers pf ON pf.page_id = p.id
+       WHERE pf.user_id = ?`,
+      [req.user.id]
+    );
+    res.json({ created, following });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/pages', requireAuth, async (req, res) => {
+  try {
+    const { name, category = '', description = '' } = req.body;
+    if (!name) return res.status(400).json({ error: 'Page name is required' });
+    const [result] = await pool.query(
+      'INSERT INTO pages (owner_id, name, category, description) VALUES (?, ?, ?, ?)',
+      [req.user.id, name, category, description]
+    );
+    res.status(201).json({ id: result.insertId, owner_id: req.user.id, name, category, description });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== FRIENDS, CONTACTS, SEARCH ========================
+app.get('/api/friends', requireAuth, async (req, res) => {
+  try {
+    const [requests] = await pool.query(
+      `SELECT fr.id, u.id AS user_id, u.name
+       FROM friend_requests fr
+       JOIN users u ON u.id = fr.sender_id
+       WHERE fr.receiver_id = ? AND fr.status = 'pending'`,
+      [req.user.id]
+    );
+    const [suggestions] = await pool.query(
+      'SELECT id, name FROM users WHERE id != ? LIMIT 30',
+      [req.user.id]
+    );
+    res.json({ requests, suggestions });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/contacts', requireAuth, async (req, res) => {
+  try {
+    const [rows] = await pool.query('SELECT id, name FROM users WHERE id != ? ORDER BY name ASC', [req.user.id]);
+    const items = rows.map(u => ({
+      ...u,
+      online: onlineUsers.has(String(u.id))
+    }));
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/search', requireAuth, async (req, res) => {
+  try {
+    const q = `%${String(req.query.q || '').trim()}%`;
+    const [users] = await pool.query('SELECT id, name FROM users WHERE name LIKE ? LIMIT 20', [q]);
+    const [groups] = await pool.query('SELECT id, name, description FROM groups_tbl WHERE name LIKE ? LIMIT 20', [q]);
+    const [pages] = await pool.query('SELECT id, name, category FROM pages WHERE name LIKE ? LIMIT 20', [q]);
+    const [posts] = await pool.query(
+      `SELECT p.*, u.name AS author FROM posts p JOIN users u ON u.id = p.author_id WHERE p.text LIKE ? ORDER BY p.created_at DESC LIMIT 30`,
+      [q]
+    );
+    res.json({ users, groups, pages, posts });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== MESSAGES (TEXT, IMAGE, VIDEO, VOICE & VIDEO NOTES) ========================
+app.get('/api/messages/:peerId', requireAuth, async (req, res) => {
+  try {
+    const peerId = Number(req.params.peerId);
+    const [rows] = await pool.query(
+      `SELECT * FROM messages
+       WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)
+       ORDER BY created_at ASC`,
+      [req.user.id, peerId, peerId, req.user.id]
+    );
+    res.json({ messages: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/messages/:peerId', requireAuth, async (req, res) => {
+  try {
+    const peerId = Number(req.params.peerId);
+    const { text = '', mediaUrl = null, mediaType = 'text' } = req.body;
+    const [result] = await pool.query(
+      'INSERT INTO messages (sender_id, receiver_id, text, media_url, media_type) VALUES (?, ?, ?, ?, ?)',
+      [req.user.id, peerId, text, mediaUrl, mediaType]
+    );
+    const msg = {
+      id: result.insertId,
+      sender_id: req.user.id,
+      receiver_id: peerId,
+      text,
+      media_url: mediaUrl,
+      media_type: mediaType,
+      reaction: null,
+      created_at: new Date().toISOString()
+    };
+    const peerSockets = onlineUsers.get(String(peerId));
+    if (peerSockets) {
+      for (const sid of peerSockets) io.to(sid).emit('message:new', msg);
+    }
+    res.status(201).json(msg);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/messages/:id/reaction', requireAuth, async (req, res) => {
+  try {
+    const emoji = String(req.body.emoji || '');
+    await pool.query('UPDATE messages SET reaction = ? WHERE id = ?', [emoji || null, Number(req.params.id)]);
+    res.json({ ok: true, reaction: emoji });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== MARKETPLACE & NOTIFICATIONS ========================
+app.get('/api/marketplace', requireAuth, async (_req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT m.*, u.name AS seller_name
+       FROM marketplace_items m
+       JOIN users u ON u.id = m.seller_id
+       ORDER BY m.created_at DESC`
+    );
+    res.json({ items: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/marketplace', requireAuth, async (req, res) => {
+  try {
+    const { title, price, category = '', location = '', description = '', mediaUrl = null } = req.body;
+    const [result] = await pool.query(
+      `INSERT INTO marketplace_items (seller_id, title, price, category, location, description, media_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [req.user.id, title, price, category, location, description, mediaUrl]
+    );
+    res.status(201).json({ id: result.insertId, seller_id: req.user.id, title, price, category, location, description, mediaUrl });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/notifications', requireAuth, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
+      [req.user.id]
+    );
+    res.json({ items: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/notifications/read', requireAuth, async (req, res) => {
+  try {
+    await pool.query('UPDATE notifications SET is_read = TRUE WHERE user_id = ?', [req.user.id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== SOCKET.IO PRESENCE & WEBRTC SIGNALING ========================
+io.on('connection', (socket) => {
+  socket.on('presence:join', (userId) => {
+    const key = String(userId);
+    if (!onlineUsers.has(key)) onlineUsers.set(key, new Set());
+    onlineUsers.get(key).add(socket.id);
+    socket.userId = key;
+    io.emit('presence:update', Array.from(onlineUsers.keys()));
+  });
+
+  // WebRTC Voice & Video Call Signaling
+  socket.on('call:offer', ({ to, offer, callType }) => {
+    const targets = onlineUsers.get(String(to));
+    if (targets) {
+      for (const sid of targets) {
+        io.to(sid).emit('call:offer', { from: socket.userId, offer, callType });
+      }
+    }
+  });
+
+  socket.on('call:answer', ({ to, answer }) => {
+    const targets = onlineUsers.get(String(to));
+    if (targets) {
+      for (const sid of targets) {
+        io.to(sid).emit('call:answer', { from: socket.userId, answer });
+      }
+    }
+  });
+
+  socket.on('call:ice-candidate', ({ to, candidate }) => {
+    const targets = onlineUsers.get(String(to));
+    if (targets) {
+      for (const sid of targets) {
+        io.to(sid).emit('call:ice-candidate', { from: socket.userId, candidate });
+      }
+    }
+  });
+
+  socket.on('call:end', ({ to }) => {
+    const targets = onlineUsers.get(String(to));
+    if (targets) {
+      for (const sid of targets) {
+        io.to(sid).emit('call:end', { from: socket.userId });
+      }
+    }
+  });
+
+  socket.on('disconnect', () => {
+    if (socket.userId && onlineUsers.has(socket.userId)) {
+      const set = onlineUsers.get(socket.userId);
+      set.delete(socket.id);
+      if (set.size === 0) onlineUsers.delete(socket.userId);
+      io.emit('presence:update', Array.from(onlineUsers.keys()));
+    }
   });
 });
-app.post('/api/ads', auth, (req, res) => {
-  const ad = { id: nextId(), objective: req.body.objective, title: req.body.title, status: 'active', reach: 0, engagement: 0, clicks: 0 };
-  db.ads.unshift(ad);
-  saveDb();
-  res.status(201).json(ad);
-});
 
-app.get('/api/orders', auth, (_, res) => res.json(db.orders));
-app.post('/api/storage/clear', auth, (_, res) => res.json({ ok: true, clearedAt: new Date().toISOString() }));
-app.get('/api/help', auth, (_, res) => res.json({ help: 'Twikky Help Centre', creatorSupport: 'Creator Studio Support', about: 'Twikky Social Platform · Kimberley, South Africa' }));
-app.get('/api/account-status', auth, (_, res) => res.json({ status: 'Good standing', restrictions: [] }));
-app.get('/api/support-inbox', auth, (_, res) => res.json(db.supportInbox));
-app.post('/api/reports', auth, (req, res) => {
-  const rep = { id: nextId(), reason: req.body.reason || 'General issue', status: 'Received', time: new Date().toISOString() };
-  db.reports.unshift(rep);
-  saveDb();
-  res.status(201).json(rep);
-});
-
-app.get('/api/settings', auth, (_, res) => res.json(db.settings));
-app.patch('/api/settings', auth, (req, res) => {
-  if (typeof req.body.darkMode === 'boolean') {
-    req.body.theme = req.body.darkMode ? 'dark' : 'light';
-  }
-  Object.assign(db.settings, req.body);
-  saveDb();
-  res.json(db.settings);
-});
-
-// Always return JSON on unmatched API routes
-app.use('/api', (req, res) => {
-  res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
-});
-
-app.listen(PORT, () => console.log(`Twikky server running at http://localhost:${PORT}`));
+// Start server after initializing database schema
+initDatabase()
+  .then(() => {
+    server.listen(PORT, () => {
+      console.log(`Twikky server listening on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Database initialization failed:', err);
+    process.exit(1);
+  });
