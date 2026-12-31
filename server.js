@@ -24,7 +24,7 @@ const dbConfig = {
   port: Number(process.env.DB_PORT || 4000),
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
-  database: process.env.DB_NAME,
+  database: process.env.DB_NAME || 'twikky_db',
   ssl: process.env.DB_SSL === 'false' ? undefined : { rejectUnauthorized: true },
   waitForConnections: true,
   connectionLimit: 10,
@@ -35,7 +35,7 @@ const pool = mysql.createPool(dbConfig);
 
 // Middleware
 app.use(cors({
-  origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',').map(s => s.trim()),
+  origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',').map((s) => s.trim()),
   credentials: true
 }));
 app.use(express.json({ limit: '50mb' }));
@@ -45,16 +45,25 @@ app.use(cookieParser());
 // Socket.IO for online presence, chat, and WebRTC voice/video call signaling
 const io = new Server(server, {
   cors: {
-    origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',').map(s => s.trim()),
+    origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',').map((s) => s.trim()),
     credentials: true
   }
 });
 
 const onlineUsers = new Map(); // userId -> Set(socketId)
 
+function formatFullName(user) {
+  return `${user.first_name || ''} ${user.last_name || ''}`.trim() || 'Member';
+}
+
 function signToken(user) {
   return jwt.sign(
-    { id: user.id, email: user.email, name: user.name },
+    {
+      id: user.id,
+      email: user.email,
+      first_name: user.first_name,
+      last_name: user.last_name
+    },
     JWT_SECRET,
     { expiresIn: JWT_EXPIRES_IN }
   );
@@ -82,26 +91,25 @@ async function requireAuth(req, res, next) {
     if (!token) return res.status(401).json({ error: 'Authentication required' });
     const decoded = jwt.verify(token, JWT_SECRET);
     const [rows] = await pool.query(
-      `SELECT id, first_name, last_name, CONCAT(first_name, ' ', last_name) AS name,
-              email, phone, bio, about, relationship_status, school, university,
-              avatar_url, cover_url, dark_mode, is_online, last_seen_at
+      `SELECT id, first_name, last_name, email, phone, avatar_url, cover_url, bio, about,
+              relationship_status, school, university, stats_visibility, contacts_consent,
+              dark_mode, is_online, last_seen_at
        FROM users WHERE id = ? LIMIT 1`,
       [decoded.id]
     );
     if (!rows.length) return res.status(401).json({ error: 'Account not found' });
     req.user = rows[0];
     next();
-  } catch (err) {
+  } catch (_err) {
     return res.status(401).json({ error: 'Invalid or expired session' });
   }
 }
 
-// Initialize TiDB / MySQL schema (matches user's exact twikky_db schema; no demo data)
+// Safe DB check: avoids foreign-key mismatch errors against existing twikky_db schema
 async function initDatabase() {
-  // Verify database connection without creating incompatible foreign keys
   await pool.query('SELECT 1');
-  await pool.query(
-    `CREATE TABLE IF NOT EXISTS users (
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
       id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
       first_name VARCHAR(80) NOT NULL,
       last_name VARCHAR(80) NOT NULL,
@@ -125,9 +133,8 @@ async function initDatabase() {
       last_seen_at DATETIME NULL,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-    ) ENGINE=InnoDB`
-  );
-}
+    ) ENGINE=InnoDB
+  `);
 }
 
 // Health check
@@ -143,26 +150,37 @@ app.get('/api/health', async (_req, res) => {
 // ======================== AUTH ROUTES ========================
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const rawName = String(req.body.name || '').trim();
-    const parts = rawName ? rawName.split(/\s+/) : [];
-    const first_name = String(req.body.first_name || req.body.firstName || parts[0] || '').trim();
-    const last_name = String(req.body.last_name || req.body.lastName || parts.slice(1).join(' ') || '').trim();
+    const firstName = String(req.body.firstName || req.body.first_name || '').trim();
+    const lastName = String(req.body.lastName || req.body.last_name || '').trim();
     const email = String(req.body.email || '').trim().toLowerCase();
     const password = String(req.body.password || '');
-    if (!first_name || !email || !password) {
-      return res.status(400).json({ error: 'First name, email, and password are required' });
+    const phone = req.body.phone ? String(req.body.phone).trim() : null;
+
+    if (!firstName || !lastName || !email || !password) {
+      return res.status(400).json({ error: 'First name, last name, email, and password are required' });
     }
     const [existing] = await pool.query('SELECT id FROM users WHERE email = ? LIMIT 1', [email]);
     if (existing.length) {
       return res.status(409).json({ error: 'An account with this email already exists' });
     }
+
     const passwordHash = await bcrypt.hash(password, 10);
     const [result] = await pool.query(
-      'INSERT INTO users (first_name, last_name, email, password_hash, is_online, last_seen_at) VALUES (?, ?, ?, ?, 1, NOW())',
-      [first_name, last_name || first_name, email, passwordHash]
+      'INSERT INTO users (first_name, last_name, email, phone, password_hash, is_online, last_seen_at) VALUES (?, ?, ?, ?, ?, 1, NOW())',
+      [firstName, lastName, email, phone, passwordHash]
     );
-    const fullName = `${first_name} ${last_name || first_name}`.trim();
-    const user = { id: result.insertId, first_name, last_name: last_name || first_name, name: fullName, email, bio: '', dark_mode: 0 };
+
+    const user = {
+      id: result.insertId,
+      first_name: firstName,
+      last_name: lastName,
+      email,
+      phone,
+      dark_mode: 0,
+      stats_visibility: 'everyone',
+      contacts_consent: null,
+      is_online: 1
+    };
     const token = signToken(user);
     setAuthCookie(res, token);
     res.status(201).json({ user, token });
@@ -179,8 +197,9 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(400).json({ error: 'Email and password are required' });
     }
     const [rows] = await pool.query(
-      `SELECT id, first_name, last_name, CONCAT(first_name, ' ', last_name) AS name,
-              email, password_hash, bio, dark_mode
+      `SELECT id, first_name, last_name, email, phone, password_hash, avatar_url, cover_url,
+              bio, about, relationship_status, school, university, stats_visibility,
+              contacts_consent, dark_mode
        FROM users WHERE email = ? LIMIT 1`,
       [email]
     );
@@ -190,59 +209,167 @@ app.post('/api/auth/login', async (req, res) => {
 
     await pool.query('UPDATE users SET is_online = 1, last_seen_at = NOW() WHERE id = ?', [rows[0].id]);
 
-    const user = {
-      id: rows[0].id,
-      first_name: rows[0].first_name,
-      last_name: rows[0].last_name,
-      name: rows[0].name,
-      email: rows[0].email,
-      bio: rows[0].bio,
-      dark_mode: rows[0].dark_mode
-    };
+    const user = { ...rows[0], is_online: 1 };
+    delete user.password_hash;
+
     const token = signToken(user);
     setAuthCookie(res, token);
-    res.json({ user, token });
+    res.json({ ...user, user, token });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/auth/logout', (_req, res) => {
-  res.clearCookie('twikky_token', {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax'
-  });
-  res.json({ ok: true });
+app.post('/api/auth/logout', requireAuth, async (req, res) => {
+  try {
+    await pool.query('UPDATE users SET is_online = 0, last_seen_at = NOW() WHERE id = ?', [req.user.id]);
+    res.clearCookie('twikky_token', {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax'
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
-  res.json({ user: req.user });
+  res.json(req.user);
 });
 
-app.patch('/api/preferences', requireAuth, async (req, res) => {
+app.patch('/api/auth/profile-media', requireAuth, async (req, res) => {
   try {
-    const dark_mode = req.body.theme === 'dark' || req.body.dark_mode ? 1 : 0;
-    await pool.query('UPDATE users SET dark_mode = ? WHERE id = ?', [dark_mode, req.user.id]);
-    res.json({ ok: true, theme: dark_mode ? 'dark' : 'light', dark_mode });
+    const updates = [];
+    const params = [];
+    if (req.body.avatarUrl !== undefined) {
+      updates.push('avatar_url = ?');
+      params.push(req.body.avatarUrl || null);
+    }
+    if (req.body.coverUrl !== undefined) {
+      updates.push('cover_url = ?');
+      params.push(req.body.coverUrl || null);
+    }
+    if (updates.length) {
+      params.push(req.user.id);
+      await pool.query(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
+    }
+    const [rows] = await pool.query(
+      `SELECT id, first_name, last_name, email, phone, avatar_url, cover_url, bio, about,
+              relationship_status, school, university, stats_visibility, contacts_consent, dark_mode
+       FROM users WHERE id = ? LIMIT 1`,
+      [req.user.id]
+    );
+    res.json(rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// Switch between personal profile and a page created by the user
-app.post('/api/profile/switch', requireAuth, async (req, res) => {
+app.patch('/api/users/me', requireAuth, async (req, res) => {
   try {
-    const pageId = req.body.pageId || null;
-    if (pageId) {
-      const [pages] = await pool.query(
-        'SELECT id FROM pages WHERE id = ? AND owner_id = ? LIMIT 1',
-        [pageId, req.user.id]
-      );
-      if (!pages.length) return res.status(403).json({ error: 'Not authorized for this page' });
+    const allowed = [
+      'first_name',
+      'last_name',
+      'phone',
+      'bio',
+      'about',
+      'relationship_status',
+      'school',
+      'university',
+      'stats_visibility',
+      'dark_mode'
+    ];
+    const sets = [];
+    const params = [];
+    for (const key of allowed) {
+      if (req.body[key] !== undefined) {
+        sets.push(`${key} = ?`);
+        params.push(req.body[key]);
+      }
     }
-    await pool.query('UPDATE users SET active_page_id = ? WHERE id = ?', [pageId, req.user.id]);
-    res.json({ ok: true, active_page_id: pageId });
+    if (sets.length) {
+      params.push(req.user.id);
+      await pool.query(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, params);
+    }
+    const [rows] = await pool.query(
+      `SELECT id, first_name, last_name, email, phone, avatar_url, cover_url, bio, about,
+              relationship_status, school, university, stats_visibility, contacts_consent, dark_mode
+       FROM users WHERE id = ? LIMIT 1`,
+      [req.user.id]
+    );
+    res.json(rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== PRESENCE & CONTACTS ========================
+app.post('/api/presence/heartbeat', requireAuth, async (req, res) => {
+  try {
+    await pool.query('UPDATE users SET is_online = 1, last_seen_at = NOW() WHERE id = ?', [req.user.id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/presence/offline', requireAuth, async (req, res) => {
+  try {
+    await pool.query('UPDATE users SET is_online = 0, last_seen_at = NOW() WHERE id = ?', [req.user.id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/presence/unread-summary', requireAuth, async (req, res) => {
+  try {
+    const [bySender] = await pool.query(
+      'SELECT sender_id, COUNT(*) AS unread_count FROM messages WHERE receiver_id = ? AND is_read = 0 GROUP BY sender_id',
+      [req.user.id]
+    );
+    const totalUnread = bySender.reduce((sum, r) => sum + Number(r.unread_count || 0), 0);
+    res.json({ total_unread: totalUnread, by_sender: bySender });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/presence/contacts-consent', requireAuth, async (req, res) => {
+  try {
+    const consent = req.body.allowed ? 1 : 0;
+    await pool.query('UPDATE users SET contacts_consent = ? WHERE id = ?', [consent, req.user.id]);
+    res.json({ ok: true, contacts_consent: consent });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/presence/contacts-sync', requireAuth, async (req, res) => {
+  try {
+    const contacts = Array.isArray(req.body.contacts) ? req.body.contacts : [];
+    let matched = 0;
+    for (const c of contacts) {
+      const email = c.email ? String(c.email).trim().toLowerCase() : null;
+      const phone = c.phone ? String(c.phone).trim() : null;
+      let matchedUserId = null;
+      if (email || phone) {
+        const [found] = await pool.query(
+          'SELECT id FROM users WHERE id != ? AND ((? IS NOT NULL AND email = ?) OR (? IS NOT NULL AND phone = ?)) LIMIT 1',
+          [req.user.id, email, email, phone, phone]
+        );
+        if (found.length) {
+          matchedUserId = found[0].id;
+          matched += 1;
+        }
+      }
+      await pool.query(
+        'INSERT INTO user_contacts (owner_id, contact_name, contact_email, contact_phone, matched_user_id) VALUES (?, ?, ?, ?, ?)',
+        [req.user.id, c.name || null, email, phone, matchedUserId]
+      );
+    }
+    res.json({ synced: contacts.length, matched });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -251,15 +378,15 @@ app.post('/api/profile/switch', requireAuth, async (req, res) => {
 // ======================== POSTS, COMMENTS, REACTIONS, SHARING ========================
 async function hydratePosts(postRows, currentUserId) {
   if (!postRows.length) return [];
-  const ids = postRows.map(p => p.id);
+  const ids = postRows.map((p) => p.id);
 
   const [reactionRows] = await pool.query(
     'SELECT post_id, user_id, reaction_type FROM post_reactions WHERE post_id IN (?)',
     [ids]
   );
   const [commentRows] = await pool.query(
-    `SELECT c.id, c.post_id, c.parent_comment_id AS parent_id, c.author_id, c.content AS text, c.created_at,
-            CONCAT(u.first_name, ' ', u.last_name) AS author
+    `SELECT c.id, c.post_id, c.parent_comment_id, c.author_id, c.content, c.created_at,
+            u.first_name, u.last_name
      FROM post_comments c
      JOIN users u ON u.id = c.author_id
      WHERE c.post_id IN (?)
@@ -270,50 +397,48 @@ async function hydratePosts(postRows, currentUserId) {
     'SELECT post_id FROM saved_items WHERE user_id = ? AND post_id IN (?)',
     [currentUserId, ids]
   );
+  const savedSet = new Set(savedRows.map((r) => r.post_id));
 
-  const savedSet = new Set(savedRows.map(r => r.post_id));
-
-  return postRows.map(p => {
+  return postRows.map((p) => {
     const reactions = {};
     let myReaction = null;
+    let reactionCount = 0;
     for (const r of reactionRows) {
       if (r.post_id === p.id) {
         reactions[r.reaction_type] = (reactions[r.reaction_type] || 0) + 1;
+        reactionCount += 1;
         if (r.user_id === currentUserId) myReaction = r.reaction_type;
       }
     }
-    const comments = commentRows.filter(c => c.post_id === p.id);
+    const comments = commentRows.filter((c) => c.post_id === p.id);
     return {
       ...p,
-      text: p.content,
+      author: formatFullName(p),
       reactions,
-      myReaction,
+      reaction_count: reactionCount,
+      my_reaction: myReaction,
       comments,
+      comment_count: comments.length,
       saved: savedSet.has(p.id)
     };
   });
 }
 
-app.get('/api/posts', requireAuth, async (req, res) => {
+app.get('/api/posts/feed', requireAuth, async (req, res) => {
   try {
-    const { groupId, pageId, userId } = req.query;
-    const params = [];
-    let where = 'WHERE 1=1';
-    if (groupId) { where += ' AND p.group_id = ?'; params.push(groupId); }
-    if (pageId) { where += ' AND p.page_id = ?'; params.push(pageId); }
-    if (userId) { where += ' AND p.author_id = ?'; params.push(userId); }
-
     const [rows] = await pool.query(
-      `SELECT p.*, CONCAT(u.first_name, ' ', u.last_name) AS author
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url
        FROM posts p
        JOIN users u ON u.id = p.author_id
-       ${where}
+       WHERE p.author_id NOT IN (
+         SELECT blocked_id FROM user_blocks WHERE blocker_id = ? AND block_type = 'profile'
+       )
        ORDER BY p.created_at DESC
        LIMIT 100`,
-      params
+      [req.user.id]
     );
-    const items = await hydratePosts(rows, req.user.id);
-    res.json({ items });
+    const hydrated = await hydratePosts(rows, req.user.id);
+    res.json(hydrated);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -321,15 +446,20 @@ app.get('/api/posts', requireAuth, async (req, res) => {
 
 app.post('/api/posts', requireAuth, async (req, res) => {
   try {
-    const content = String(req.body.content ?? req.body.text ?? '').trim();
-    const { mediaUrl = '', mediaType = null, groupId = null, pageId = null } = req.body;
+    const {
+      content = '',
+      mediaUrl = null,
+      mediaType = null,
+      privacy = 'friends',
+      groupId = null,
+      pageId = null
+    } = req.body;
     const [result] = await pool.query(
-      `INSERT INTO posts (author_id, page_id, group_id, content, media_url, media_type)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [req.user.id, pageId || null, groupId, content, mediaUrl || null, mediaType]
+      'INSERT INTO posts (author_id, page_id, group_id, content, media_url, media_type, privacy) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [req.user.id, pageId || null, groupId || null, content, mediaUrl, mediaType, privacy]
     );
     const [rows] = await pool.query(
-      `SELECT p.*, CONCAT(u.first_name, ' ', u.last_name) AS author
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url
        FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id = ?`,
       [result.insertId]
     );
@@ -340,17 +470,41 @@ app.post('/api/posts', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/posts/:id/reactions', requireAuth, async (req, res) => {
+app.patch('/api/posts/:id', requireAuth, async (req, res) => {
   try {
     const postId = Number(req.params.id);
-    const emojiMap = { '👍': 'like', '❤️': 'love', '🤗': 'care', '😆': 'haha', '😮': 'wow', '😢': 'sad', '😡': 'angry', '🖕': 'fuck_you' };
-    const raw = String(req.body.reaction_type || req.body.emoji || 'like');
-    const reactionType = emojiMap[raw] || raw;
-    const [existing] = await pool.query(
-      'SELECT reaction_type FROM post_reactions WHERE post_id = ? AND user_id = ?',
-      [postId, req.user.id]
-    );
-    if (existing.length && existing[0].reaction_type === reactionType && req.body.toggleSame) {
+    const [rows] = await pool.query('SELECT author_id FROM posts WHERE id = ? LIMIT 1', [postId]);
+    if (!rows.length) return res.status(404).json({ error: 'Post not found' });
+    if (Number(rows[0].author_id) !== Number(req.user.id)) {
+      return res.status(403).json({ error: 'Not allowed to edit this post' });
+    }
+    await pool.query('UPDATE posts SET content = ? WHERE id = ?', [String(req.body.content || ''), postId]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/posts/:id', requireAuth, async (req, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const [rows] = await pool.query('SELECT author_id FROM posts WHERE id = ? LIMIT 1', [postId]);
+    if (!rows.length) return res.status(404).json({ error: 'Post not found' });
+    if (Number(rows[0].author_id) !== Number(req.user.id)) {
+      return res.status(403).json({ error: 'Not allowed to delete this post' });
+    }
+    await pool.query('DELETE FROM posts WHERE id = ?', [postId]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/reactions/:postId', requireAuth, async (req, res) => {
+  try {
+    const postId = Number(req.params.postId);
+    const reactionType = req.body.type;
+    if (!reactionType) {
       await pool.query('DELETE FROM post_reactions WHERE post_id = ? AND user_id = ?', [postId, req.user.id]);
     } else {
       await pool.query(
@@ -358,70 +512,40 @@ app.post('/api/posts/:id/reactions', requireAuth, async (req, res) => {
         [postId, req.user.id, reactionType]
       );
     }
-    const [rows] = await pool.query(
-      `SELECT p.*, CONCAT(u.first_name, ' ', u.last_name) AS author
-       FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id = ?`,
-      [postId]
-    );
-    const [post] = await hydratePosts(rows, req.user.id);
-    res.json(post);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/posts/:id/comments', requireAuth, async (req, res) => {
-  try {
-    const postId = Number(req.params.id);
-    const content = String(req.body.content ?? req.body.text ?? '').trim();
-    const parentId = req.body.parentId || null;
-    if (!content) return res.status(400).json({ error: 'Comment text is required' });
-    await pool.query(
-      'INSERT INTO post_comments (post_id, parent_comment_id, author_id, content) VALUES (?, ?, ?, ?)',
-      [postId, parentId, req.user.id, content]
-    );
-    const [rows] = await pool.query(
-      `SELECT p.*, CONCAT(u.first_name, ' ', u.last_name) AS author
-       FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id = ?`,
-      [postId]
-    );
-    const [post] = await hydratePosts(rows, req.user.id);
-    res.json(post);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/posts/:id/comments', requireAuth, async (req, res) => {
-  try {
-    const postId = Number(req.params.id);
-    const text = String(req.body.text || '').trim();
-    const parentId = req.body.parentId || null;
-    if (!text) return res.status(400).json({ error: 'Comment text is required' });
-    await pool.query(
-      'INSERT INTO comments (post_id, parent_id, author_id, text) VALUES (?, ?, ?, ?)',
-      [postId, parentId, req.user.id, text]
-    );
-    const [rows] = await pool.query(
-      'SELECT p.*, u.name AS author FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id = ?',
-      [postId]
-    );
-    const [post] = await hydratePosts(rows, req.user.id);
-    res.json(post);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/comments/:id/reactions', requireAuth, async (req, res) => {
-  try {
-    const commentId = Number(req.params.id);
-    const emoji = String(req.body.emoji || '👍');
-    await pool.query(
-      'INSERT INTO comment_reactions (comment_id, user_id, emoji) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE emoji = VALUES(emoji)',
-      [commentId, req.user.id, emoji]
-    );
     res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/posts/:id/comments', requireAuth, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT c.id, c.post_id, c.parent_comment_id, c.author_id, c.content, c.created_at,
+              u.first_name, u.last_name
+       FROM post_comments c
+       JOIN users u ON u.id = c.author_id
+       WHERE c.post_id = ?
+       ORDER BY c.created_at ASC`,
+      [Number(req.params.id)]
+    );
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/posts/:id/comments', requireAuth, async (req, res) => {
+  try {
+    const postId = Number(req.params.id);
+    const content = String(req.body.content || '').trim();
+    const parentCommentId = req.body.parentCommentId || null;
+    if (!content) return res.status(400).json({ error: 'Comment content is required' });
+    const [result] = await pool.query(
+      'INSERT INTO post_comments (post_id, author_id, parent_comment_id, content) VALUES (?, ?, ?, ?)',
+      [postId, req.user.id, parentCommentId, content]
+    );
+    res.status(201).json({ id: result.insertId, post_id: postId, author_id: req.user.id, content });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -430,52 +554,34 @@ app.post('/api/comments/:id/reactions', requireAuth, async (req, res) => {
 app.post('/api/posts/:id/share', requireAuth, async (req, res) => {
   try {
     const sharedPostId = Number(req.params.id);
-    const caption = String(req.body.caption || '').trim();
+    const content = String(req.body.caption || '').trim();
     const groupId = req.body.groupId || null;
     const [result] = await pool.query(
-      'INSERT INTO posts (author_id, group_id, shared_post_id, text) VALUES (?, ?, ?, ?)',
-      [req.user.id, groupId, sharedPostId, caption]
+      'INSERT INTO posts (author_id, group_id, shared_post_id, content, privacy) VALUES (?, ?, ?, ?, ?)',
+      [req.user.id, groupId, sharedPostId, content, 'public']
     );
-    const [rows] = await pool.query(
-      'SELECT p.*, u.name AS author FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id = ?',
-      [result.insertId]
-    );
-    const [post] = await hydratePosts(rows, req.user.id);
-    res.status(201).json(post);
+    res.status(201).json({ id: result.insertId, shared_post_id: sharedPostId });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/posts/:id/save', requireAuth, async (req, res) => {
-  try {
-    const postId = Number(req.params.id);
-    const [existing] = await pool.query(
-      'SELECT 1 FROM saved_posts WHERE user_id = ? AND post_id = ?',
-      [req.user.id, postId]
-    );
-    if (existing.length) {
-      await pool.query('DELETE FROM saved_posts WHERE user_id = ? AND post_id = ?', [req.user.id, postId]);
-    } else {
-      await pool.query('INSERT INTO saved_posts (user_id, post_id) VALUES (?, ?)', [req.user.id, postId]);
-    }
-    res.json({ saved: !existing.length });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ======================== STORIES & VIEWERS ========================
-app.get('/api/stories', requireAuth, async (_req, res) => {
+// ======================== STORIES ========================
+app.get('/api/stories', requireAuth, async (req, res) => {
   try {
     const [rows] = await pool.query(
-      `SELECT s.*, s.user_id AS author_id, CONCAT(u.first_name, ' ', u.last_name) AS author
+      `SELECT s.*, u.first_name, u.last_name, u.avatar_url
        FROM stories s
        JOIN users u ON u.id = s.user_id
+       WHERE s.expires_at > NOW()
+         AND s.user_id NOT IN (
+           SELECT blocked_id FROM user_blocks WHERE blocker_id = ? AND block_type = 'profile'
+         )
        ORDER BY s.created_at DESC
-       LIMIT 50`
+       LIMIT 50`,
+      [req.user.id]
     );
-    res.json({ items: rows });
+    res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -485,156 +591,350 @@ app.post('/api/stories', requireAuth, async (req, res) => {
   try {
     const { caption = '', mediaUrl = '', mediaType = 'image' } = req.body;
     const [result] = await pool.query(
-      'INSERT INTO stories (user_id, caption, media_url, media_type, expires_at) VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR))',
-      [req.user.id, caption, mediaUrl || '', mediaType]
+      'INSERT INTO stories (user_id, media_url, media_type, caption, expires_at) VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR))',
+      [req.user.id, mediaUrl, mediaType, caption]
     );
-    res.status(201).json({ id: result.insertId, author: req.user.name, caption, mediaUrl, mediaType });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/stories/:id/viewers', requireAuth, async (req, res) => {
-  try {
-    const [rows] = await pool.query(
-      `SELECT u.id, CONCAT(u.first_name, ' ', u.last_name) AS name, sv.viewed_at
-       FROM story_views sv
-       JOIN users u ON u.id = sv.viewer_id
-       WHERE sv.story_id = ?
-       ORDER BY sv.viewed_at DESC`,
-      [Number(req.params.id)]
-    );
-    res.json({ viewers: rows });
+    res.status(201).json({ id: result.insertId });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 // ======================== GROUPS ========================
-app.post('/api/groups', requireAuth, async (req, res) => {
-  try {
-    const { name, description = '' } = req.body;
-    if (!name) return res.status(400).json({ error: 'Group name is required' });
-    const [result] = await pool.query(
-      'INSERT INTO groups_tbl (name, description, owner_id) VALUES (?, ?, ?)',
-      [name, description, req.user.id]
-    );
-    await pool.query(
-      'INSERT INTO group_members (group_id, user_id, role) VALUES (?, ?, "admin")',
-      [result.insertId, req.user.id]
-    );
-    res.status(201).json({ id: result.insertId, name, description, role: 'admin' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/groups/:id/members', requireAuth, async (req, res) => {
+app.get('/api/groups', requireAuth, async (req, res) => {
   try {
     const [rows] = await pool.query(
-      `SELECT u.id, CONCAT(u.first_name, ' ', u.last_name) AS name, gm.role, gm.joined_at
-       FROM group_members gm
-       JOIN users u ON u.id = gm.user_id
-       WHERE gm.group_id = ?
-       ORDER BY FIELD(gm.role, 'admin', 'moderator', 'member'), u.first_name ASC`,
-      [Number(req.params.id)]
-    );
-    res.json({ members: rows });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ======================== PAGES ========================
-app.get('/api/pages', requireAuth, async (req, res) => {
-  try {
-    const [created] = await pool.query('SELECT * FROM pages WHERE owner_id = ?', [req.user.id]);
-    const [following] = await pool.query(
-      `SELECT p.* FROM pages p
-       JOIN page_followers pf ON pf.page_id = p.id
-       WHERE pf.user_id = ?`,
+      `SELECT g.*,
+              CASE WHEN gm.user_id IS NULL THEN 0 ELSE 1 END AS is_member,
+              gm.role
+       FROM groups_tbl g
+       LEFT JOIN group_members gm ON gm.group_id = g.id AND gm.user_id = ?
+       ORDER BY g.created_at DESC`,
       [req.user.id]
     );
-    res.json({ created, following });
+    res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/pages', requireAuth, async (req, res) => {
+app.post('/api/groups', requireAuth, async (req, res) => {
   try {
-    const { name, category = '', description = '' } = req.body;
-    if (!name) return res.status(400).json({ error: 'Page name is required' });
+    const name = String(req.body.name || '').trim();
+    const privacy = req.body.privacy === 'private' ? 'private' : 'public';
+    const description = String(req.body.description || '').trim();
+    if (!name) return res.status(400).json({ error: 'Group name is required' });
     const [result] = await pool.query(
-      'INSERT INTO pages (owner_id, name, category, description) VALUES (?, ?, ?, ?)',
-      [req.user.id, name, category, description]
+      'INSERT INTO groups_tbl (owner_id, name, privacy, description) VALUES (?, ?, ?, ?)',
+      [req.user.id, name, privacy, description]
     );
-    res.status(201).json({ id: result.insertId, owner_id: req.user.id, name, category, description });
+    await pool.query(
+      "INSERT INTO group_members (group_id, user_id, role) VALUES (?, ?, 'admin')",
+      [result.insertId, req.user.id]
+    );
+    res.status(201).json({ id: result.insertId, name, privacy, description, is_member: 1 });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// ======================== FRIENDS, CONTACTS, SEARCH ========================
+app.post('/api/groups/:id/join', requireAuth, async (req, res) => {
+  try {
+    const groupId = Number(req.params.id);
+    await pool.query(
+      "INSERT IGNORE INTO group_members (group_id, user_id, role) VALUES (?, ?, 'member')",
+      [groupId, req.user.id]
+    );
+    await pool.query(
+      'UPDATE groups_tbl SET member_count = (SELECT COUNT(*) FROM group_members WHERE group_id = ?) WHERE id = ?',
+      [groupId, groupId]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ======================== USERS, FRIENDS, FOLLOWS, BLOCKS ========================
+app.get('/api/users/:id', requireAuth, async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    const [rows] = await pool.query(
+      `SELECT id, first_name, last_name, email, phone, avatar_url, cover_url, bio, about,
+              relationship_status, school, university, stats_visibility, is_online, last_seen_at
+       FROM users WHERE id = ? LIMIT 1`,
+      [targetId]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'User not found' });
+
+    const [friendRows] = await pool.query(
+      'SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ? LIMIT 1',
+      [req.user.id, targetId]
+    );
+    const [followRows] = await pool.query(
+      'SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? LIMIT 1',
+      [req.user.id, targetId]
+    );
+    const [blockRows] = await pool.query(
+      'SELECT block_type FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?',
+      [req.user.id, targetId]
+    );
+    const [friendsCountRow] = await pool.query(
+      'SELECT COUNT(*) AS cnt FROM friendships WHERE user_id = ?',
+      [targetId]
+    );
+    const [followersCountRow] = await pool.query(
+      'SELECT COUNT(*) AS cnt FROM follows WHERE following_id = ?',
+      [targetId]
+    );
+    const [postRows] = await pool.query(
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url
+       FROM posts p JOIN users u ON u.id = p.author_id
+       WHERE p.author_id = ? ORDER BY p.created_at DESC LIMIT 50`,
+      [targetId]
+    );
+
+    const user = rows[0];
+    const isFriend = friendRows.length > 0;
+    const canSeeStats =
+      user.stats_visibility === 'everyone' ||
+      targetId === req.user.id ||
+      (user.stats_visibility === 'friends' && isFriend);
+
+    res.json({
+      user,
+      relationship: { is_friend: isFriend, is_following: followRows.length > 0 },
+      block_state: {
+        aBlockedProfile: blockRows.some((b) => b.block_type === 'profile'),
+        aBlockedBMessages: blockRows.some((b) => b.block_type === 'messages')
+      },
+      stats: {
+        can_see_stats: canSeeStats,
+        friends_count: canSeeStats ? Number(friendsCountRow[0].cnt || 0) : null,
+        followers_count: canSeeStats ? Number(followersCountRow[0].cnt || 0) : null
+      },
+      posts: await hydratePosts(postRows, req.user.id)
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/friends', requireAuth, async (req, res) => {
   try {
-    const [requests] = await pool.query(
-      `SELECT fr.id, u.id AS user_id, CONCAT(u.first_name, ' ', u.last_name) AS name
+    const [rows] = await pool.query(
+      `SELECT u.id, u.first_name, u.last_name, u.avatar_url, u.is_online, u.last_seen_at
+       FROM friendships f
+       JOIN users u ON u.id = f.friend_id
+       WHERE f.user_id = ?
+       ORDER BY u.first_name ASC, u.last_name ASC`,
+      [req.user.id]
+    );
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/friends/requests', requireAuth, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT fr.id AS request_id, u.id, u.first_name, u.last_name, u.avatar_url
        FROM friend_requests fr
        JOIN users u ON u.id = fr.requester_id
        WHERE fr.receiver_id = ? AND fr.status = 'pending'`,
       [req.user.id]
     );
-    const [suggestions] = await pool.query(
-      `SELECT id, CONCAT(first_name, ' ', last_name) AS name
-       FROM users WHERE id != ? LIMIT 30`,
-      [req.user.id]
-    );
-    res.json({ requests, suggestions });
+    res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/contacts', requireAuth, async (req, res) => {
+app.get('/api/friends/suggestions', requireAuth, async (req, res) => {
   try {
     const [rows] = await pool.query(
-      `SELECT id, first_name, last_name, CONCAT(first_name, ' ', last_name) AS name, is_online
-       FROM users WHERE id != ? ORDER BY first_name ASC, last_name ASC`,
-      [req.user.id]
+      `SELECT u.id, u.first_name, u.last_name, u.avatar_url,
+              CASE WHEN uc.matched_user_id IS NULL THEN 0 ELSE 1 END AS from_contacts
+       FROM users u
+       LEFT JOIN user_contacts uc ON uc.owner_id = ? AND uc.matched_user_id = u.id
+       WHERE u.id != ?
+         AND u.id NOT IN (SELECT friend_id FROM friendships WHERE user_id = ?)
+         AND u.id NOT IN (SELECT blocked_id FROM user_blocks WHERE blocker_id = ? AND block_type = 'profile')
+       ORDER BY from_contacts DESC, u.id DESC
+       LIMIT 24`,
+      [req.user.id, req.user.id, req.user.id, req.user.id]
     );
-    const items = rows.map(u => ({
-      ...u,
-      online: Boolean(u.is_online) || onlineUsers.has(String(u.id))
-    }));
-    res.json({ items });
+    res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
+app.get('/api/recommendations/pymk', requireAuth, async (req, res) => {
+  const [rows] = await pool.query(
+    `SELECT u.id, u.first_name, u.last_name, u.avatar_url,
+            CASE WHEN uc.matched_user_id IS NULL THEN 0 ELSE 1 END AS from_contacts
+     FROM users u
+     LEFT JOIN user_contacts uc ON uc.owner_id = ? AND uc.matched_user_id = u.id
+     WHERE u.id != ?
+       AND u.id NOT IN (SELECT friend_id FROM friendships WHERE user_id = ?)
+       AND u.id NOT IN (SELECT blocked_id FROM user_blocks WHERE blocker_id = ? AND block_type = 'profile')
+     ORDER BY from_contacts DESC, u.id DESC
+     LIMIT 24`,
+    [req.user.id, req.user.id, req.user.id, req.user.id]
+  );
+  res.json(rows);
+});
+
+app.get('/api/recommendations/feed', requireAuth, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url,
+              eu.first_name AS endorsed_by_first_name, eu.last_name AS endorsed_by_last_name,
+              pr.reaction_type AS endorsed_reaction
+       FROM post_reactions pr
+       JOIN posts p ON p.id = pr.post_id
+       JOIN users u ON u.id = p.author_id
+       JOIN users eu ON eu.id = pr.user_id
+       WHERE pr.user_id IN (SELECT friend_id FROM friendships WHERE user_id = ?)
+         AND p.author_id != ?
+       ORDER BY pr.created_at DESC
+       LIMIT 15`,
+      [req.user.id, req.user.id]
+    );
+    const shortVids = rows.filter((r) => r.media_type === 'video');
+    res.json({ posts: rows, short_vids: shortVids });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/friends/request', requireAuth, async (req, res) => {
+  try {
+    const receiverId = Number(req.body.receiverId);
+    if (!receiverId || receiverId === Number(req.user.id)) {
+      return res.status(400).json({ error: 'Invalid receiver' });
+    }
+    await pool.query(
+      "INSERT INTO friend_requests (requester_id, receiver_id, status) VALUES (?, ?, 'pending') ON DUPLICATE KEY UPDATE status = 'pending'",
+      [req.user.id, receiverId]
+    );
+    res.status(201).json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/friends/requests/:id', requireAuth, async (req, res) => {
+  try {
+    const requestId = Number(req.params.id);
+    const action = req.body.action === 'accept' ? 'accepted' : 'declined';
+    const [rows] = await pool.query(
+      'SELECT requester_id, receiver_id FROM friend_requests WHERE id = ? AND receiver_id = ? LIMIT 1',
+      [requestId, req.user.id]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Request not found' });
+    await pool.query('UPDATE friend_requests SET status = ? WHERE id = ?', [action, requestId]);
+    if (action === 'accepted') {
+      const a = rows[0].requester_id;
+      const b = rows[0].receiver_id;
+      await pool.query('INSERT IGNORE INTO friendships (user_id, friend_id) VALUES (?, ?), (?, ?)', [a, b, b, a]);
+    }
+    res.json({ ok: true, status: action });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/follows/:userId', requireAuth, async (req, res) => {
+  await pool.query(
+    'INSERT IGNORE INTO follows (follower_id, following_id) VALUES (?, ?)',
+    [req.user.id, Number(req.params.userId)]
+  );
+  res.json({ ok: true });
+});
+
+app.delete('/api/follows/:userId', requireAuth, async (req, res) => {
+  await pool.query(
+    'DELETE FROM follows WHERE follower_id = ? AND following_id = ?',
+    [req.user.id, Number(req.params.userId)]
+  );
+  res.json({ ok: true });
+});
+
+app.get('/api/blocks', requireAuth, async (req, res) => {
+  const [rows] = await pool.query(
+    `SELECT ub.blocked_id, ub.block_type, u.first_name, u.last_name
+     FROM user_blocks ub JOIN users u ON u.id = ub.blocked_id
+     WHERE ub.blocker_id = ?`,
+    [req.user.id]
+  );
+  res.json(rows);
+});
+
+app.post('/api/blocks', requireAuth, async (req, res) => {
+  const blockedId = Number(req.body.userId);
+  const blockType = req.body.blockType === 'messages' ? 'messages' : 'profile';
+  await pool.query(
+    'INSERT IGNORE INTO user_blocks (blocker_id, blocked_id, block_type) VALUES (?, ?, ?)',
+    [req.user.id, blockedId, blockType]
+  );
+  if (blockType === 'profile') {
+    await pool.query(
+      'DELETE FROM friendships WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)',
+      [req.user.id, blockedId, blockedId, req.user.id]
+    );
+  }
+  res.json({ ok: true });
+});
+
+app.delete('/api/blocks/:userId', requireAuth, async (req, res) => {
+  const blockedId = Number(req.params.userId);
+  const blockType = req.query.type === 'messages' ? 'messages' : 'profile';
+  await pool.query(
+    'DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ? AND block_type = ?',
+    [req.user.id, blockedId, blockType]
+  );
+  res.json({ ok: true });
+});
+
+// ======================== SEARCH ========================
 app.get('/api/search', requireAuth, async (req, res) => {
   try {
     const q = `%${String(req.query.q || '').trim()}%`;
     const [users] = await pool.query(
-      `SELECT id, CONCAT(first_name, ' ', last_name) AS name
-       FROM users WHERE CONCAT(first_name, ' ', last_name) LIKE ? LIMIT 20`,
+      `SELECT id, first_name, last_name, email, avatar_url
+       FROM users
+       WHERE CONCAT(first_name, ' ', last_name) LIKE ? OR email LIKE ?
+       LIMIT 20`,
+      [q, q]
+    );
+    const [groups] = await pool.query(
+      `SELECT g.id, g.name, g.description,
+              CASE WHEN gm.user_id IS NULL THEN 0 ELSE 1 END AS is_member
+       FROM groups_tbl g
+       LEFT JOIN group_members gm ON gm.group_id = g.id AND gm.user_id = ?
+       WHERE g.name LIKE ? LIMIT 20`,
+      [req.user.id, q]
+    );
+    const [postRows] = await pool.query(
+      `SELECT p.*, u.first_name, u.last_name, u.avatar_url
+       FROM posts p JOIN users u ON u.id = p.author_id
+       WHERE p.content LIKE ? ORDER BY p.created_at DESC LIMIT 30`,
       [q]
     );
-    const [groups] = await pool.query('SELECT id, name, description FROM groups_tbl WHERE name LIKE ? LIMIT 20', [q]);
-    const [pages] = await pool.query('SELECT id, name, category FROM pages WHERE name LIKE ? LIMIT 20', [q]);
-    const [posts] = await pool.query(
-      `SELECT p.*, CONCAT(u.first_name, ' ', u.last_name) AS author
-       FROM posts p JOIN users u ON u.id = p.author_id WHERE p.content LIKE ? ORDER BY p.created_at DESC LIMIT 30`,
-      [q]
-    );
-    res.json({ users, groups, pages, posts });
+    res.json({
+      users,
+      groups,
+      posts: await hydratePosts(postRows, req.user.id)
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// ======================== MESSAGES (TEXT, IMAGE, VIDEO, VOICE & VIDEO NOTES) ========================
+// ======================== MESSAGES ========================
 app.get('/api/messages/:peerId', requireAuth, async (req, res) => {
   try {
     const peerId = Number(req.params.peerId);
@@ -644,7 +944,11 @@ app.get('/api/messages/:peerId', requireAuth, async (req, res) => {
        ORDER BY created_at ASC`,
       [req.user.id, peerId, peerId, req.user.id]
     );
-    res.json({ messages: rows });
+    await pool.query(
+      'UPDATE messages SET is_read = 1, read_at = NOW() WHERE sender_id = ? AND receiver_id = ? AND is_read = 0',
+      [peerId, req.user.id]
+    );
+    res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -653,19 +957,26 @@ app.get('/api/messages/:peerId', requireAuth, async (req, res) => {
 app.post('/api/messages/:peerId', requireAuth, async (req, res) => {
   try {
     const peerId = Number(req.params.peerId);
-    const { text = '', mediaUrl = null, mediaType = 'text' } = req.body;
+    const [blocked] = await pool.query(
+      "SELECT 1 FROM user_blocks WHERE blocker_id = ? AND blocked_id = ? AND block_type IN ('messages','profile') LIMIT 1",
+      [peerId, req.user.id]
+    );
+    if (blocked.length) {
+      return res.status(403).json({ error: 'You cannot message this user' });
+    }
+    const { body = '', mediaUrl = null, messageType = 'text', durationSec = null } = req.body;
     const [result] = await pool.query(
-      'INSERT INTO messages (sender_id, receiver_id, text, media_url, media_type) VALUES (?, ?, ?, ?, ?)',
-      [req.user.id, peerId, text, mediaUrl, mediaType]
+      'INSERT INTO messages (sender_id, receiver_id, message_type, body, media_url, duration_sec) VALUES (?, ?, ?, ?, ?, ?)',
+      [req.user.id, peerId, messageType, body, mediaUrl, durationSec]
     );
     const msg = {
       id: result.insertId,
       sender_id: req.user.id,
       receiver_id: peerId,
-      text,
+      message_type: messageType,
+      body,
       media_url: mediaUrl,
-      media_type: mediaType,
-      reaction: null,
+      duration_sec: durationSec,
       created_at: new Date().toISOString()
     };
     const peerSockets = onlineUsers.get(String(peerId));
@@ -673,81 +984,6 @@ app.post('/api/messages/:peerId', requireAuth, async (req, res) => {
       for (const sid of peerSockets) io.to(sid).emit('message:new', msg);
     }
     res.status(201).json(msg);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/messages/:id/reaction', requireAuth, async (req, res) => {
-  try {
-    const emoji = String(req.body.emoji || '');
-    await pool.query('UPDATE messages SET reaction = ? WHERE id = ?', [emoji || null, Number(req.params.id)]);
-    res.json({ ok: true, reaction: emoji });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ======================== MARKETPLACE & NOTIFICATIONS ========================
-app.get('/api/marketplace', requireAuth, async (_req, res) => {
-  try {
-    const [rows] = await pool.query(
-      `SELECT m.*, CONCAT(u.first_name, ' ', u.last_name) AS seller_name
-       FROM marketplace_listings m
-       JOIN users u ON u.id = m.seller_id
-       ORDER BY m.created_at DESC`
-    );
-    res.json({ items: rows });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/marketplace', requireAuth, async (req, res) => {
-  try {
-    const { title, price, price_zar, category = 'General', location = '', description = '', mediaUrl = null } = req.body;
-    const numericPrice = Number(String(price_zar ?? price ?? '0').replace(/[^0-9.]/g, '')) || 0;
-    const [result] = await pool.query(
-      `INSERT INTO marketplace_listings (seller_id, title, price_zar, category, location, description, media_url)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [req.user.id, title, numericPrice, category, location, description, mediaUrl]
-    );
-    res.status(201).json({ id: result.insertId, seller_id: req.user.id, title, price_zar: numericPrice, category, location, description, mediaUrl });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/marketplace', requireAuth, async (req, res) => {
-  try {
-    const { title, price, category = '', location = '', description = '', mediaUrl = null } = req.body;
-    const [result] = await pool.query(
-      `INSERT INTO marketplace_items (seller_id, title, price, category, location, description, media_url)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [req.user.id, title, price, category, location, description, mediaUrl]
-    );
-    res.status(201).json({ id: result.insertId, seller_id: req.user.id, title, price, category, location, description, mediaUrl });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/notifications', requireAuth, async (req, res) => {
-  try {
-    const [rows] = await pool.query(
-      'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
-      [req.user.id]
-    );
-    res.json({ items: rows });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/notifications/read', requireAuth, async (req, res) => {
-  try {
-    await pool.query('UPDATE notifications SET is_read = TRUE WHERE user_id = ?', [req.user.id]);
-    res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -763,40 +999,31 @@ io.on('connection', (socket) => {
     io.emit('presence:update', Array.from(onlineUsers.keys()));
   });
 
-  // WebRTC Voice & Video Call Signaling
   socket.on('call:offer', ({ to, offer, callType }) => {
     const targets = onlineUsers.get(String(to));
     if (targets) {
-      for (const sid of targets) {
-        io.to(sid).emit('call:offer', { from: socket.userId, offer, callType });
-      }
+      for (const sid of targets) io.to(sid).emit('call:offer', { from: socket.userId, offer, callType });
     }
   });
 
   socket.on('call:answer', ({ to, answer }) => {
     const targets = onlineUsers.get(String(to));
     if (targets) {
-      for (const sid of targets) {
-        io.to(sid).emit('call:answer', { from: socket.userId, answer });
-      }
+      for (const sid of targets) io.to(sid).emit('call:answer', { from: socket.userId, answer });
     }
   });
 
   socket.on('call:ice-candidate', ({ to, candidate }) => {
     const targets = onlineUsers.get(String(to));
     if (targets) {
-      for (const sid of targets) {
-        io.to(sid).emit('call:ice-candidate', { from: socket.userId, candidate });
-      }
+      for (const sid of targets) io.to(sid).emit('call:ice-candidate', { from: socket.userId, candidate });
     }
   });
 
   socket.on('call:end', ({ to }) => {
     const targets = onlineUsers.get(String(to));
     if (targets) {
-      for (const sid of targets) {
-        io.to(sid).emit('call:end', { from: socket.userId });
-      }
+      for (const sid of targets) io.to(sid).emit('call:end', { from: socket.userId });
     }
   });
 
@@ -810,7 +1037,7 @@ io.on('connection', (socket) => {
   });
 });
 
-// Start server after initializing database schema
+// Start server after checking database connectivity
 initDatabase()
   .then(() => {
     server.listen(PORT, () => {
