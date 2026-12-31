@@ -98,7 +98,9 @@ async function requireAuth(req, res, next) {
 
 // Initialize TiDB / MySQL schema (matches user's exact twikky_db schema; no demo data)
 async function initDatabase() {
-  const statements = [
+  // Verify database connection without creating incompatible foreign keys
+  await pool.query('SELECT 1');
+  await pool.query(
     `CREATE TABLE IF NOT EXISTS users (
       id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
       first_name VARCHAR(80) NOT NULL,
@@ -124,11 +126,8 @@ async function initDatabase() {
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     ) ENGINE=InnoDB`
-  ];
-
-  for (const sql of statements) {
-    await pool.query(sql);
-  }
+  );
+}
 }
 
 // Health check
