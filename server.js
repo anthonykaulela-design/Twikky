@@ -13,11 +13,26 @@ const { Server } = require('socket.io');
 const app = express();
 const server = http.createServer(app);
 
-// Environment configuration
-const PORT = process.env.PORT || 3000;
+// Environment configuration (aligned with your Render environment variables)
+const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-render-env';
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
-const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || '*';
+
+const rawOrigins =
+  process.env.CLIENT_ORIGIN ||
+  process.env.FRONTEND_ORIGIN ||
+  '*';
+
+const allowedOrigins =
+  rawOrigins === '*'
+    ? true
+    : rawOrigins
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+const sslEnabled =
+  String(process.env.DB_ENABLE_SSL ?? process.env.DB_SSL ?? 'true').toLowerCase() !== 'false';
 
 const dbConfig = {
   host: process.env.DB_HOST,
@@ -25,7 +40,7 @@ const dbConfig = {
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
   database: process.env.DB_NAME || 'twikky_db',
-  ssl: process.env.DB_SSL === 'false' ? undefined : { rejectUnauthorized: true },
+  ssl: sslEnabled ? { rejectUnauthorized: true } : undefined,
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0
@@ -34,10 +49,12 @@ const dbConfig = {
 const pool = mysql.createPool(dbConfig);
 
 // Middleware
-app.use(cors({
-  origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',').map((s) => s.trim()),
-  credentials: true
-}));
+app.use(
+  cors({
+    origin: allowedOrigins,
+    credentials: true
+  })
+);
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use(cookieParser());
@@ -45,7 +62,7 @@ app.use(cookieParser());
 // Socket.IO for online presence, chat, and WebRTC voice/video call signaling
 const io = new Server(server, {
   cors: {
-    origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',').map((s) => s.trim()),
+    origin: allowedOrigins,
     credentials: true
   }
 });
@@ -105,36 +122,14 @@ async function requireAuth(req, res, next) {
   }
 }
 
-// Safe DB check: avoids foreign-key mismatch errors against existing twikky_db schema
+// Verify TiDB/MySQL connectivity without running DDL that triggers fk_1 errors
 async function initDatabase() {
-  await pool.query('SELECT 1');
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS users (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      first_name VARCHAR(80) NOT NULL,
-      last_name VARCHAR(80) NOT NULL,
-      email VARCHAR(190) NOT NULL UNIQUE,
-      phone VARCHAR(40) NULL,
-      password_hash VARCHAR(255) NOT NULL,
-      referral_code VARCHAR(40) NULL,
-      referred_by_user_id BIGINT UNSIGNED NULL,
-      avatar_url VARCHAR(500) NULL,
-      cover_url VARCHAR(500) NULL,
-      bio VARCHAR(500) NULL,
-      about TEXT NULL,
-      relationship_status VARCHAR(80) NULL,
-      school VARCHAR(160) NULL,
-      university VARCHAR(160) NULL,
-      birth_date DATE NULL,
-      stats_visibility ENUM('everyone', 'friends', 'only_me') NOT NULL DEFAULT 'everyone',
-      contacts_consent TINYINT(1) NULL DEFAULT NULL,
-      dark_mode TINYINT(1) NOT NULL DEFAULT 0,
-      is_online TINYINT(1) NOT NULL DEFAULT 0,
-      last_seen_at DATETIME NULL,
-      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-    ) ENGINE=InnoDB
-  `);
+  const conn = await pool.getConnection();
+  try {
+    await conn.query('SELECT 1');
+  } finally {
+    conn.release();
+  }
 }
 
 // Health check
@@ -772,19 +767,23 @@ app.get('/api/friends/suggestions', requireAuth, async (req, res) => {
 });
 
 app.get('/api/recommendations/pymk', requireAuth, async (req, res) => {
-  const [rows] = await pool.query(
-    `SELECT u.id, u.first_name, u.last_name, u.avatar_url,
-            CASE WHEN uc.matched_user_id IS NULL THEN 0 ELSE 1 END AS from_contacts
-     FROM users u
-     LEFT JOIN user_contacts uc ON uc.owner_id = ? AND uc.matched_user_id = u.id
-     WHERE u.id != ?
-       AND u.id NOT IN (SELECT friend_id FROM friendships WHERE user_id = ?)
-       AND u.id NOT IN (SELECT blocked_id FROM user_blocks WHERE blocker_id = ? AND block_type = 'profile')
-     ORDER BY from_contacts DESC, u.id DESC
-     LIMIT 24`,
-    [req.user.id, req.user.id, req.user.id, req.user.id]
-  );
-  res.json(rows);
+  try {
+    const [rows] = await pool.query(
+      `SELECT u.id, u.first_name, u.last_name, u.avatar_url,
+              CASE WHEN uc.matched_user_id IS NULL THEN 0 ELSE 1 END AS from_contacts
+       FROM users u
+       LEFT JOIN user_contacts uc ON uc.owner_id = ? AND uc.matched_user_id = u.id
+       WHERE u.id != ?
+         AND u.id NOT IN (SELECT friend_id FROM friendships WHERE user_id = ?)
+         AND u.id NOT IN (SELECT blocked_id FROM user_blocks WHERE blocker_id = ? AND block_type = 'profile')
+       ORDER BY from_contacts DESC, u.id DESC
+       LIMIT 24`,
+      [req.user.id, req.user.id, req.user.id, req.user.id]
+    );
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/recommendations/feed', requireAuth, async (req, res) => {
@@ -848,55 +847,75 @@ app.patch('/api/friends/requests/:id', requireAuth, async (req, res) => {
 });
 
 app.post('/api/follows/:userId', requireAuth, async (req, res) => {
-  await pool.query(
-    'INSERT IGNORE INTO follows (follower_id, following_id) VALUES (?, ?)',
-    [req.user.id, Number(req.params.userId)]
-  );
-  res.json({ ok: true });
+  try {
+    await pool.query(
+      'INSERT IGNORE INTO follows (follower_id, following_id) VALUES (?, ?)',
+      [req.user.id, Number(req.params.userId)]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.delete('/api/follows/:userId', requireAuth, async (req, res) => {
-  await pool.query(
-    'DELETE FROM follows WHERE follower_id = ? AND following_id = ?',
-    [req.user.id, Number(req.params.userId)]
-  );
-  res.json({ ok: true });
+  try {
+    await pool.query(
+      'DELETE FROM follows WHERE follower_id = ? AND following_id = ?',
+      [req.user.id, Number(req.params.userId)]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/blocks', requireAuth, async (req, res) => {
-  const [rows] = await pool.query(
-    `SELECT ub.blocked_id, ub.block_type, u.first_name, u.last_name
-     FROM user_blocks ub JOIN users u ON u.id = ub.blocked_id
-     WHERE ub.blocker_id = ?`,
-    [req.user.id]
-  );
-  res.json(rows);
+  try {
+    const [rows] = await pool.query(
+      `SELECT ub.blocked_id, ub.block_type, u.first_name, u.last_name
+       FROM user_blocks ub JOIN users u ON u.id = ub.blocked_id
+       WHERE ub.blocker_id = ?`,
+      [req.user.id]
+    );
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.post('/api/blocks', requireAuth, async (req, res) => {
-  const blockedId = Number(req.body.userId);
-  const blockType = req.body.blockType === 'messages' ? 'messages' : 'profile';
-  await pool.query(
-    'INSERT IGNORE INTO user_blocks (blocker_id, blocked_id, block_type) VALUES (?, ?, ?)',
-    [req.user.id, blockedId, blockType]
-  );
-  if (blockType === 'profile') {
+  try {
+    const blockedId = Number(req.body.userId);
+    const blockType = req.body.blockType === 'messages' ? 'messages' : 'profile';
     await pool.query(
-      'DELETE FROM friendships WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)',
-      [req.user.id, blockedId, blockedId, req.user.id]
+      'INSERT IGNORE INTO user_blocks (blocker_id, blocked_id, block_type) VALUES (?, ?, ?)',
+      [req.user.id, blockedId, blockType]
     );
+    if (blockType === 'profile') {
+      await pool.query(
+        'DELETE FROM friendships WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)',
+        [req.user.id, blockedId, blockedId, req.user.id]
+      );
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-  res.json({ ok: true });
 });
 
 app.delete('/api/blocks/:userId', requireAuth, async (req, res) => {
-  const blockedId = Number(req.params.userId);
-  const blockType = req.query.type === 'messages' ? 'messages' : 'profile';
-  await pool.query(
-    'DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ? AND block_type = ?',
-    [req.user.id, blockedId, blockType]
-  );
-  res.json({ ok: true });
+  try {
+    const blockedId = Number(req.params.userId);
+    const blockType = req.query.type === 'messages' ? 'messages' : 'profile';
+    await pool.query(
+      'DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ? AND block_type = ?',
+      [req.user.id, blockedId, blockType]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ======================== SEARCH ========================
