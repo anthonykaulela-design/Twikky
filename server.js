@@ -407,6 +407,8 @@ async function initDatabase(conn) {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
   `);
   await ensureIndex(conn, 'posts', 'idx_posts_page', 'ALTER TABLE posts ADD INDEX idx_posts_page (page_id)');
+  await ensureColumn(conn, 'posts', 'privacy', "VARCHAR(20) NOT NULL DEFAULT 'public'");
+  await ensureColumn(conn, 'posts', 'updated_at', 'TIMESTAMP NULL DEFAULT NULL');
 
   await conn.query(`
     CREATE TABLE IF NOT EXISTS post_reactions (
@@ -543,6 +545,23 @@ async function initDatabase(conn) {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       INDEX idx_ads_page (page_id),
       INDEX idx_ads_active (is_active)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+  `);
+
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS call_logs (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      caller_id BIGINT UNSIGNED NOT NULL,
+      callee_id BIGINT UNSIGNED NOT NULL,
+      call_type VARCHAR(16) NOT NULL DEFAULT 'audio',
+      status VARCHAR(24) NOT NULL DEFAULT 'missed',
+      duration_sec INT UNSIGNED NOT NULL DEFAULT 0,
+      started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      answered_at TIMESTAMP NULL DEFAULT NULL,
+      ended_at TIMESTAMP NULL DEFAULT NULL,
+      INDEX idx_cl_caller (caller_id),
+      INDEX idx_cl_callee (callee_id),
+      INDEX idx_cl_started (started_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
   `);
 }
@@ -704,7 +723,34 @@ async function notifyMentionsInText({ text, actorId, actorName, postId = null, g
   }
 }
 
-async function hydratePosts(posts) {
+const VALID_POST_PRIVACY = new Set(['public', 'friends', 'only_me']);
+function normalizePostPrivacy(raw) {
+  const val = String(raw || 'public').toLowerCase().trim();
+  if (val === 'private' || val === 'self' || val === 'me' || val === 'onlyme' || val === 'only_me') return 'only_me';
+  if (val === 'friends' || val === 'friend') return 'friends';
+  return VALID_POST_PRIVACY.has(val) ? val : 'public';
+}
+
+function buildPostPrivacyClause(alias, meId) {
+  return {
+    sql: `(
+      ${alias}.author_id = ?
+      OR ${alias}.privacy = 'public'
+      OR ${alias}.privacy IS NULL
+      OR (
+        ${alias}.privacy = 'friends'
+        AND ${alias}.author_id IN (
+          SELECT IF(requester_id = ?, recipient_id, requester_id)
+          FROM friendships
+          WHERE status = 'accepted' AND (requester_id = ? OR recipient_id = ?)
+        )
+      )
+    )`,
+    params: [meId, meId, meId, meId],
+  };
+}
+
+async function hydratePosts(posts, viewerId = null) {
   if (!posts || !posts.length) return [];
   const postIds = posts.map((p) => Number(p.id));
   const sharedIds = [...new Set(posts.map((p) => p.shared_post_id).filter(Boolean).map(Number))];
@@ -760,6 +806,13 @@ async function hydratePosts(posts) {
   const sharedMap = {};
   if (sharedIds.length > 0) {
     const sp = sharedIds.map(() => '?').join(',');
+    const sharedParams = [...sharedIds];
+    let sharedPrivacyWhere = '';
+    if (viewerId) {
+      const pc = buildPostPrivacyClause('p', Number(viewerId));
+      sharedPrivacyWhere = ` AND ${pc.sql}`;
+      sharedParams.push(...pc.params);
+    }
     const [sharedRows] = await pool.query(
       `SELECT p.*, u.first_name, u.last_name, u.username, u.avatar_url,
               pg.name AS page_name, pg.avatar_url AS page_avatar_url,
@@ -768,8 +821,8 @@ async function hydratePosts(posts) {
        JOIN users u ON u.id = p.author_id
        LEFT JOIN pages_table pg ON pg.id = p.page_id
        LEFT JOIN groups_table g ON g.id = p.group_id
-       WHERE p.id IN (${sp})`,
-      sharedIds
+       WHERE p.id IN (${sp})${sharedPrivacyWhere}`,
+      sharedParams
     );
     for (const s of sharedRows) {
       sharedMap[Number(s.id)] = {
@@ -778,6 +831,8 @@ async function hydratePosts(posts) {
         author_id: Number(s.author_id),
         page_id: s.page_id ? Number(s.page_id) : null,
         group_id: s.group_id ? Number(s.group_id) : null,
+        privacy: normalizePostPrivacy(s.privacy),
+        updated_at: s.updated_at || null,
         author_username: s.username || '',
         author_name: `${s.first_name} ${s.last_name}`.trim(),
       };
@@ -793,12 +848,123 @@ async function hydratePosts(posts) {
       page_id: p.page_id ? Number(p.page_id) : null,
       group_id: p.group_id ? Number(p.group_id) : null,
       shared_post_id: p.shared_post_id ? Number(p.shared_post_id) : null,
+      privacy: normalizePostPrivacy(p.privacy),
+      updated_at: p.updated_at || null,
       author_username: p.username || '',
       author_name: `${p.first_name} ${p.last_name}`.trim(),
       shared_post: p.shared_post_id ? sharedMap[Number(p.shared_post_id)] || null : null,
       reactions: reactionsByPost[pid] || [],
       comments: commentsByPost[pid] || [],
     };
+  });
+}
+
+// Track active WebRTC calls so every call (answered, missed, declined, dropped) is logged in Inbox
+const activeCalls = new Map();
+function callPairKey(a, b) {
+  const x = Number(a);
+  const y = Number(b);
+  return x < y ? `${x}:${y}` : `${y}:${x}`;
+}
+
+async function persistCallMessageAndEmit({ callLogId = null, callerId, calleeId, callType, status, durationSec = 0, callerName = 'Twikky Member' }) {
+  if (!dbReady || !pool) return;
+  try {
+    const safeType = callType === 'video' ? 'video' : 'audio';
+    const safeStatus = ['completed', 'missed', 'declined', 'cancelled'].includes(status) ? status : 'missed';
+    const safeDur = Math.max(0, Math.round(Number(durationSec) || 0));
+
+    let finalLogId = callLogId;
+    if (finalLogId) {
+      await pool.query(
+        'UPDATE call_logs SET status = ?, duration_sec = ?, ended_at = NOW() WHERE id = ?',
+        [safeStatus, safeDur, finalLogId]
+      );
+    } else {
+      const [logRes] = await pool.query(
+        `INSERT INTO call_logs (caller_id, callee_id, call_type, status, duration_sec, ended_at)
+         VALUES (?, ?, ?, ?, ?, NOW())`,
+        [callerId, calleeId, safeType, safeStatus, safeDur]
+      );
+      finalLogId = logRes.insertId;
+    }
+
+    const payloadJson = JSON.stringify({
+      call_id: Number(finalLogId),
+      call_type: safeType,
+      status: safeStatus,
+      duration_sec: safeDur,
+      caller_id: Number(callerId),
+      callee_id: Number(calleeId),
+    });
+
+    const isUnreadForCallee = safeStatus === 'missed' ? 0 : 1;
+    const [msgRes] = await pool.query(
+      `INSERT INTO messages (sender_id, recipient_id, body, media_type, duration_sec, is_read)
+       VALUES (?, ?, ?, 'call', ?, ?)`,
+      [callerId, calleeId, payloadJson, safeDur, isUnreadForCallee]
+    );
+    const [msgRows] = await pool.query(
+      `SELECT m.*,
+              mi.title AS product_title, mi.price_zar AS product_price, mi.image_url AS product_image
+       FROM messages m
+       LEFT JOIN marketplace_items mi ON mi.id = m.marketplace_item_id
+       WHERE m.id = ?`,
+      [msgRes.insertId]
+    );
+    if (msgRows[0]) {
+      emitToUser(callerId, 'message:new', msgRows[0]);
+      emitToUser(calleeId, 'message:new', msgRows[0]);
+    }
+
+    const callEventPayload = {
+      id: Number(finalLogId),
+      caller_id: Number(callerId),
+      callee_id: Number(calleeId),
+      call_type: safeType,
+      status: safeStatus,
+      duration_sec: safeDur,
+    };
+    emitToUser(callerId, 'call:logged', callEventPayload);
+    emitToUser(calleeId, 'call:logged', callEventPayload);
+
+    if (safeStatus === 'missed') {
+      await createNotification({
+        userId: calleeId,
+        actorId: callerId,
+        type: 'missed_call',
+        message: `Missed ${safeType === 'video' ? 'video' : 'voice'} call from ${callerName}.`,
+      });
+    }
+  } catch (err) {
+    console.warn('[CALL LOG] persist failed:', err.message);
+  }
+}
+
+async function finalizeActiveCall(key, forcedStatus = null) {
+  const entry = activeCalls.get(key);
+  if (!entry || entry.finalized) return;
+  entry.finalized = true;
+  activeCalls.delete(key);
+
+  let status = forcedStatus;
+  let durationSec = 0;
+  if (!status) {
+    if (entry.answeredAt) {
+      status = 'completed';
+      durationSec = Math.max(1, Math.round((Date.now() - entry.answeredAt) / 1000));
+    } else {
+      status = 'missed';
+    }
+  }
+  await persistCallMessageAndEmit({
+    callLogId: entry.callLogId,
+    callerId: entry.callerId,
+    calleeId: entry.calleeId,
+    callType: entry.callType,
+    status,
+    durationSec,
+    callerName: entry.callerName,
   });
 }
 
@@ -833,10 +999,11 @@ io.on('connection', (socket) => {
     emitToUser(to, 'message:typing', { from: userId, isTyping: Boolean(isTyping) });
   });
 
-  // WebRTC Calling with Ringing for Both Users
+  // WebRTC Calling with Ringing for Both Users & Automatic Inbox Logging
   socket.on('call:offer', async ({ to, offer, callType }) => {
     const targetId = Number(to);
     if (!targetId || !offer) return;
+    const safeType = callType === 'video' ? 'video' : 'audio';
     let caller = {
       id: userId,
       first_name: socket.user.first_name || '',
@@ -864,15 +1031,55 @@ io.on('connection', (socket) => {
     }
 
     if (!isUserOnline(targetId)) {
+      await persistCallMessageAndEmit({
+        callerId: userId,
+        calleeId: targetId,
+        callType: safeType,
+        status: 'missed',
+        durationSec: 0,
+        callerName: caller.display_name,
+      });
       socket.emit('call:unavailable', { to: targetId, reason: 'offline' });
       return;
     }
 
+    const key = callPairKey(userId, targetId);
+    if (activeCalls.has(key)) {
+      await finalizeActiveCall(key, 'missed');
+    }
+
+    let callLogId = null;
+    if (dbReady && pool) {
+      try {
+        const [logRes] = await pool.query(
+          `INSERT INTO call_logs (caller_id, callee_id, call_type, status, duration_sec)
+           VALUES (?, ?, ?, 'ringing', 0)`,
+          [userId, targetId, safeType]
+        );
+        callLogId = logRes.insertId;
+      } catch (err) {
+        console.warn('[CALL LOG] insert ringing failed:', err.message);
+      }
+    }
+
+    activeCalls.set(key, {
+      callLogId,
+      callerId: userId,
+      calleeId: targetId,
+      callerName: caller.display_name,
+      callType: safeType,
+      startedAt: Date.now(),
+      answeredAt: null,
+      finalized: false,
+    });
+
+    socket.emit('call:initiated', { to: targetId, callLogId, callType: safeType });
     emitToUser(targetId, 'call:offer', {
       from: userId,
       caller,
       offer,
-      callType: callType === 'video' ? 'video' : 'audio',
+      callType: safeType,
+      callLogId,
     });
   });
 
@@ -883,11 +1090,21 @@ io.on('connection', (socket) => {
 
   socket.on('call:answer', ({ to, answer }) => {
     if (!to || !answer) return;
+    const key = callPairKey(userId, to);
+    const entry = activeCalls.get(key);
+    if (entry && !entry.answeredAt) {
+      entry.answeredAt = Date.now();
+      if (entry.callLogId && dbReady && pool) {
+        pool.query("UPDATE call_logs SET status = 'answered', answered_at = NOW() WHERE id = ?", [entry.callLogId]).catch(() => {});
+      }
+    }
     emitToUser(to, 'call:answer', { from: userId, answer });
   });
 
-  socket.on('call:reject', ({ to, reason }) => {
+  socket.on('call:reject', async ({ to, reason }) => {
     if (!to) return;
+    const key = callPairKey(userId, to);
+    await finalizeActiveCall(key, 'declined');
     emitToUser(to, 'call:reject', { from: userId, reason: reason || 'declined' });
   });
 
@@ -896,8 +1113,10 @@ io.on('connection', (socket) => {
     emitToUser(to, 'call:ice-candidate', { from: userId, candidate });
   });
 
-  socket.on('call:end', ({ to }) => {
+  socket.on('call:end', async ({ to }) => {
     if (!to) return;
+    const key = callPairKey(userId, to);
+    await finalizeActiveCall(key, null);
     emitToUser(to, 'call:end', { from: userId });
   });
 
@@ -907,6 +1126,14 @@ io.on('connection', (socket) => {
       set.delete(socket.id);
       if (set.size === 0) {
         onlineUsers.delete(userId);
+        // Finalize any active call if the user's last socket disconnects
+        for (const [key, entry] of activeCalls.entries()) {
+          if (entry.callerId === userId || entry.calleeId === userId) {
+            const otherId = entry.callerId === userId ? entry.calleeId : entry.callerId;
+            finalizeActiveCall(key, null).catch(() => {});
+            emitToUser(otherId, 'call:end', { from: userId, reason: 'disconnected' });
+          }
+        }
         if (dbReady && pool) {
           pool.query('UPDATE users SET is_online = 0, last_seen = NOW() WHERE id = ?', [userId]).catch(() => {});
         }
@@ -1725,16 +1952,25 @@ app.get('/api/posts', requireDb, authMiddleware, async (req, res, next) => {
       where.push('p.group_id = ?');
       params.push(groupId);
     } else if (pageId) {
-      // Dedicated Page Timeline (shows ALL posts belonging to that page)
+      // Dedicated Page Timeline (respect privacy unless owner)
       where.push('p.page_id = ? AND p.group_id IS NULL');
       params.push(pageId);
+      const pc = buildPostPrivacyClause('p', meId);
+      where.push(pc.sql);
+      params.push(...pc.params);
     } else if (authorId) {
-      // Profile Timeline (shows ALL posts by that user, even if NOT friends / NOT following!)
+      // Profile Timeline (respect privacy: only_me hidden from others, friends only for friends)
       where.push('p.author_id = ? AND p.page_id IS NULL AND p.group_id IS NULL');
       params.push(authorId);
+      const pc = buildPostPrivacyClause('p', meId);
+      where.push(pc.sql);
+      params.push(...pc.params);
     } else if (isWatch) {
-      // Watch tab: videos from everyone
+      // Watch tab: videos respecting privacy
       where.push("p.group_id IS NULL AND (p.media_type = 'video' OR p.media_url LIKE '%.mp4%' OR p.media_url LIKE '%.webm%' OR p.media_url LIKE 'data:video/%')");
+      const pc = buildPostPrivacyClause('p', meId);
+      where.push(pc.sql);
+      params.push(...pc.params);
     } else {
       // Main News Feed: ONLY own posts, accepted friends' posts, followed users' posts, and owned/followed pages' posts!
       where.push('p.group_id IS NULL');
@@ -1754,13 +1990,16 @@ app.get('/api/posts', requireDb, authMiddleware, async (req, res, next) => {
         ))
       )`);
       params.push(meId, meId, meId, meId, meId, meId, meId);
+      const pc = buildPostPrivacyClause('p', meId);
+      where.push(pc.sql);
+      params.push(...pc.params);
     }
 
     if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
     sql += ' ORDER BY p.created_at DESC, p.id DESC LIMIT 100';
 
     const [rows] = await pool.query(sql, params);
-    const hydrated = await hydratePosts(rows);
+    const hydrated = await hydratePosts(rows, meId);
     res.json({ posts: hydrated });
   } catch (err) {
     next(err);
@@ -1775,6 +2014,7 @@ app.post('/api/posts', requireDb, authMiddleware, async (req, res, next) => {
     const groupId = req.body.group_id ? Number(req.body.group_id) : null;
     const pageId = req.body.page_id ? Number(req.body.page_id) : null;
     const sharedPostId = req.body.shared_post_id ? Number(req.body.shared_post_id) : null;
+    const privacy = normalizePostPrivacy(req.body.privacy || 'public');
 
     if (!content && !mediaUrl && !sharedPostId) {
       return res.status(400).json({ error: 'Post cannot be empty.' });
@@ -1788,9 +2028,9 @@ app.post('/api/posts', requireDb, authMiddleware, async (req, res, next) => {
     }
 
     const [result] = await pool.query(
-      `INSERT INTO posts (author_id, group_id, page_id, shared_post_id, content, media_url, media_type)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [req.user.sub, groupId, pageId, sharedPostId, content, mediaUrl, mediaType]
+      `INSERT INTO posts (author_id, group_id, page_id, shared_post_id, content, media_url, media_type, privacy)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [req.user.sub, groupId, pageId, sharedPostId, content, mediaUrl, mediaType, privacy]
     );
 
     const actorName = `${req.user.first_name || ''} ${req.user.last_name || ''}`.trim();
@@ -1820,8 +2060,132 @@ app.post('/api/posts', requireDb, authMiddleware, async (req, res, next) => {
        WHERE p.id = ?`,
       [result.insertId]
     );
-    const hydrated = await hydratePosts(rows);
+    const hydrated = await hydratePosts(rows, Number(req.user.sub));
     res.status(201).json({ post: hydrated[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Edit post content, media, and/or privacy
+app.patch('/api/posts/:id', requireDb, authMiddleware, async (req, res, next) => {
+  try {
+    const postId = Number(req.params.id);
+    const meId = Number(req.user.sub);
+    const [existing] = await pool.query('SELECT * FROM posts WHERE id = ? LIMIT 1', [postId]);
+    if (!existing.length) return res.status(404).json({ error: 'Post not found.' });
+    const post = existing[0];
+
+    let canManage = Number(post.author_id) === meId;
+    if (!canManage && post.page_id) {
+      const [pg] = await pool.query('SELECT owner_id FROM pages_table WHERE id = ? LIMIT 1', [post.page_id]);
+      if (pg[0] && Number(pg[0].owner_id) === meId) canManage = true;
+    }
+    if (!canManage) return res.status(403).json({ error: 'You can only edit your own posts.' });
+
+    const nextContent = req.body.content !== undefined ? String(req.body.content || '').trim() : post.content;
+    let nextMediaUrl = post.media_url;
+    let nextMediaType = post.media_type;
+    if (req.body.remove_media) {
+      nextMediaUrl = null;
+      nextMediaType = null;
+    } else if (req.body.media_url !== undefined) {
+      nextMediaUrl = req.body.media_url || null;
+      nextMediaType = req.body.media_type || (nextMediaUrl ? post.media_type : null);
+    }
+    const nextPrivacy = req.body.privacy !== undefined ? normalizePostPrivacy(req.body.privacy) : normalizePostPrivacy(post.privacy);
+
+    if (!nextContent && !nextMediaUrl && !post.shared_post_id) {
+      return res.status(400).json({ error: 'Post cannot be empty.' });
+    }
+
+    await pool.query(
+      'UPDATE posts SET content = ?, media_url = ?, media_type = ?, privacy = ?, updated_at = NOW() WHERE id = ?',
+      [nextContent, nextMediaUrl, nextMediaType, nextPrivacy, postId]
+    );
+
+    const [rows] = await pool.query(
+      `SELECT p.*, u.first_name, u.last_name, u.username, u.avatar_url,
+              pg.name AS page_name, pg.avatar_url AS page_avatar_url,
+              g.name AS group_name
+       FROM posts p
+       JOIN users u ON u.id = p.author_id
+       LEFT JOIN pages_table pg ON pg.id = p.page_id
+       LEFT JOIN groups_table g ON g.id = p.group_id
+       WHERE p.id = ?`,
+      [postId]
+    );
+    const hydrated = await hydratePosts(rows, meId);
+    res.json({ post: hydrated[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Edit post audience (privacy) only
+app.patch('/api/posts/:id/privacy', requireDb, authMiddleware, async (req, res, next) => {
+  try {
+    const postId = Number(req.params.id);
+    const meId = Number(req.user.sub);
+    const [existing] = await pool.query('SELECT id, author_id, page_id FROM posts WHERE id = ? LIMIT 1', [postId]);
+    if (!existing.length) return res.status(404).json({ error: 'Post not found.' });
+    const post = existing[0];
+
+    let canManage = Number(post.author_id) === meId;
+    if (!canManage && post.page_id) {
+      const [pg] = await pool.query('SELECT owner_id FROM pages_table WHERE id = ? LIMIT 1', [post.page_id]);
+      if (pg[0] && Number(pg[0].owner_id) === meId) canManage = true;
+    }
+    if (!canManage) return res.status(403).json({ error: 'You can only change privacy on your own posts.' });
+
+    const privacy = normalizePostPrivacy(req.body.privacy);
+    await pool.query('UPDATE posts SET privacy = ? WHERE id = ?', [privacy, postId]);
+
+    const [rows] = await pool.query(
+      `SELECT p.*, u.first_name, u.last_name, u.username, u.avatar_url,
+              pg.name AS page_name, pg.avatar_url AS page_avatar_url,
+              g.name AS group_name
+       FROM posts p
+       JOIN users u ON u.id = p.author_id
+       LEFT JOIN pages_table pg ON pg.id = p.page_id
+       LEFT JOIN groups_table g ON g.id = p.group_id
+       WHERE p.id = ?`,
+      [postId]
+    );
+    const hydrated = await hydratePosts(rows, meId);
+    res.json({ post_id: postId, privacy, post: hydrated[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Delete post
+app.delete('/api/posts/:id', requireDb, authMiddleware, async (req, res, next) => {
+  try {
+    const postId = Number(req.params.id);
+    const meId = Number(req.user.sub);
+    const [existing] = await pool.query('SELECT id, author_id, page_id, group_id FROM posts WHERE id = ? LIMIT 1', [postId]);
+    if (!existing.length) return res.status(404).json({ error: 'Post not found.' });
+    const post = existing[0];
+
+    let canDelete = Number(post.author_id) === meId;
+    if (!canDelete && post.page_id) {
+      const [pg] = await pool.query('SELECT owner_id FROM pages_table WHERE id = ? LIMIT 1', [post.page_id]);
+      if (pg[0] && Number(pg[0].owner_id) === meId) canDelete = true;
+    }
+    if (!canDelete && post.group_id) {
+      const [gm] = await pool.query('SELECT role FROM group_members WHERE group_id = ? AND user_id = ? LIMIT 1', [post.group_id, meId]);
+      if (gm[0] && gm[0].role === 'admin') canDelete = true;
+    }
+    if (!canDelete) return res.status(403).json({ error: 'You can only delete your own posts.' });
+
+    await pool.query('DELETE FROM post_reactions WHERE post_id = ?', [postId]);
+    await pool.query('DELETE FROM post_comments WHERE post_id = ?', [postId]);
+    await pool.query('UPDATE posts SET shared_post_id = NULL WHERE shared_post_id = ?', [postId]);
+    await pool.query('UPDATE ads SET post_id = NULL WHERE post_id = ?', [postId]);
+    await pool.query('DELETE FROM posts WHERE id = ?', [postId]);
+
+    res.json({ ok: true, deleted_id: postId });
   } catch (err) {
     next(err);
   }
@@ -2664,6 +3028,50 @@ app.get('/api/conversations', requireDb, authMiddleware, async (req, res, next) 
   }
 });
 
+// All voice & video call history for Inbox
+app.get('/api/calls', requireDb, authMiddleware, async (req, res, next) => {
+  try {
+    const meId = Number(req.user.sub);
+    const [rows] = await pool.query(
+      `SELECT cl.*,
+              IF(cl.caller_id = ?, cl.callee_id, cl.caller_id) AS peer_id,
+              u.first_name, u.last_name, u.username, u.avatar_url, u.is_online, u.last_seen
+       FROM call_logs cl
+       JOIN users u ON u.id = IF(cl.caller_id = ?, cl.callee_id, cl.caller_id)
+       WHERE cl.caller_id = ? OR cl.callee_id = ?
+       ORDER BY cl.started_at DESC, cl.id DESC
+       LIMIT 150`,
+      [meId, meId, meId, meId]
+    );
+    res.json({
+      calls: rows.map((r) => ({
+        id: Number(r.id),
+        caller_id: Number(r.caller_id),
+        callee_id: Number(r.callee_id),
+        peer_id: Number(r.peer_id),
+        peer: formatUserRow({
+          id: r.peer_id,
+          first_name: r.first_name,
+          last_name: r.last_name,
+          username: r.username,
+          avatar_url: r.avatar_url,
+          is_online: r.is_online,
+          last_seen: r.last_seen,
+        }),
+        direction: Number(r.caller_id) === meId ? 'outgoing' : 'incoming',
+        call_type: r.call_type === 'video' ? 'video' : 'audio',
+        status: r.status || 'missed',
+        duration_sec: Number(r.duration_sec || 0),
+        started_at: r.started_at,
+        answered_at: r.answered_at || null,
+        ended_at: r.ended_at || null,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Notifications
 // ---------------------------------------------------------------------------
@@ -2758,13 +3166,14 @@ app.get('/api/search', requireDb, authMiddleware, async (req, res, next) => {
          JOIN users u ON u.id = p.author_id
          LEFT JOIN pages_table pg ON pg.id = p.page_id
          LEFT JOIN groups_table g ON g.id = p.group_id
-         WHERE p.content LIKE ?
+         WHERE (p.content LIKE ?
             OR CONCAT(u.first_name, ' ', u.last_name) LIKE ?
             OR u.username LIKE ?
             OR pg.name LIKE ?
-            OR g.name LIKE ?
+            OR g.name LIKE ?)
+           AND ${buildPostPrivacyClause('p', meId).sql}
          ORDER BY p.created_at DESC LIMIT 40`,
-        [like, like, like, like, like]
+        [like, like, like, like, like, ...buildPostPrivacyClause('p', meId).params]
       ),
       pool.query(
         `SELECT a.*, pg.name AS page_name, pg.avatar_url AS page_avatar_url, pg.category AS page_category
@@ -2784,7 +3193,7 @@ app.get('/api/search', requireDb, authMiddleware, async (req, res, next) => {
       ),
     ]);
 
-    const posts = await hydratePosts(rawPosts);
+    const posts = await hydratePosts(rawPosts, meId);
 
     res.json({
       query: q,
